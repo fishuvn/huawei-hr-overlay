@@ -1,13 +1,13 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
   <PropertyGroup>
-    <!-- Use Windows WinRT TFM when building for win-* RID (or on Windows with no RID); pure net8.0 on Linux & macOS -->
+    <!-- Use Windows WinRT TFM when building for win-* RID (or on Windows with no RID); pure net10.0 on Linux & macOS -->
     <IsWindowsTarget Condition="'$(RuntimeIdentifier)' != '' and $(RuntimeIdentifier.StartsWith('win'))">true</IsWindowsTarget>
     <IsWindowsTarget Condition="'$(RuntimeIdentifier)' == '' and '$(OS)' == 'Windows_NT'">true</IsWindowsTarget>
 
     <OutputType>WinExe</OutputType>
-    <TargetFramework Condition="'$(IsWindowsTarget)' == 'true'">net8.0-windows10.0.19041.0</TargetFramework>
-    <TargetFramework Condition="'$(IsWindowsTarget)' != 'true'">net8.0</TargetFramework>
+    <TargetFramework Condition="'$(IsWindowsTarget)' == 'true'">net10.0-windows10.0.19041.0</TargetFramework>
+    <TargetFramework Condition="'$(IsWindowsTarget)' != 'true'">net10.0</TargetFramework>
     <DefineConstants Condition="'$(IsWindowsTarget)' == 'true'">$(DefineConstants);WINDOWS_BLE</DefineConstants>
 
     <Nullable>enable</Nullable>
