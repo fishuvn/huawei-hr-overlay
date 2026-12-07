@@ -16,11 +16,10 @@
     <string>APPL</string>
     <key>CFBundleExecutable</key>
     <string>HuaweiHROverlay</string>
-    <!-- Matches the .NET 10 Mach-O apphost deployment floor (minos 12.0);
-         note that .NET 10 officially supports macOS 15+ and Avalonia 11.3 targets macOS 14+,
-         and minimum supported macOS version remains unverified on physical macOS hardware. -->
+    <!-- Aligned with .NET 10's official macOS support baseline (macOS 15).
+         Physical macOS execution testing is not yet verified. -->
     <key>LSMinimumSystemVersion</key>
-    <string>12.0</string>
+    <string>15.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
     <key>NSBluetoothAlwaysUsageDescription</key>

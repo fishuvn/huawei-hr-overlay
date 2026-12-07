@@ -66,7 +66,7 @@ Ensure BlueZ is active (`sudo systemctl enable --now bluetooth`):
    ```
 4. Grant **Bluetooth** access when macOS prompts on first scan (**System Settings → Privacy & Security → Bluetooth**).
 
-> **macOS Minimum Version Note:** Minimum supported macOS version remains **unverified** on physical macOS hardware. Official `.NET 10` support covers **macOS 15+** and Avalonia 11.3 targets **macOS 14+** (while `Info.plist` sets `LSMinimumSystemVersion` to `12.0` to match the `.NET 10` Mach-O `apphost` binary floor).
+> **macOS Baseline & Verification Status:** Official supported baseline is **macOS 15+** (aligned with `.NET 10` and `Info.plist` `LSMinimumSystemVersion = 15.0`). Physical macOS execution and Bluetooth testing are **not yet verified**.
 
 > **Built-in GitHub Updater:** The app checks `fishuvn/huawei-hr-overlay` releases automatically on launch (or via **Check Updates**), selects the matching package/binary for your OS & architecture, and verifies SHA-256 checksums.
 
@@ -119,7 +119,7 @@ We distinguish clearly between hardware tested directly and devices expected to 
 | **Standard BLE GATT Protocol** | 8-bit & 16-bit GATT `0x2A37` HR packet parsing | **Verified by automated tests** | Tested across valid, boundary, and malformed payloads |
 | **Windows 10/11 (WinRT BLE)** | Huawei Watch / Band with *HR Data Broadcast* | **Implemented & compiled (`win-x64`)** | Original primary platform; requires Windows BT 4.0+/5.0+ adapter |
 | **Linux (BlueZ over D-Bus)** | Debian 12/13, Ubuntu, Arch, Fedora | **Compiled & unit-tested; physical watch test pending** | Uses standard `org.bluez` System D-Bus; community verification open in Issue #1 |
-| **macOS (CoreBluetooth)** | Apple Silicon (`arm64`) & Intel (`x64`) | **Compiled (`osx-arm64`, `osx-x64`); minimum macOS version & physical watch test unverified** | In-process Objective-C CoreBluetooth bridge; .NET 10 officially supports macOS 15+ and Avalonia 11.3 targets macOS 14+; requires Bluetooth TCC permission |
+| **macOS (CoreBluetooth)** | Apple Silicon (`arm64`) & Intel (`x64`) | **Compiled (`osx-arm64`, `osx-x64`); physical macOS execution & watch testing not yet verified** | In-process Objective-C CoreBluetooth bridge; official supported baseline is macOS 15+ (`.NET 10`); requires Bluetooth TCC permission |
 | **Expected Wearable Support** | Huawei Watch GT2–GT6, Watch Ultimate, Watch Fit 1–5, Band 6–11; Polar H10, Wahoo TICKR, Garmin HRM, Coospo, Magene | **Expected via GATT `0x180D`** | Any sensor broadcasting standard BLE GATT Heart Rate Service `0x180D` / `0x2A37` |
 | **Unsupported** | Watches without BLE GATT `0x180D` broadcast mode | **Not supported** | Proprietary/encrypted-only watch protocols are not used |
 
