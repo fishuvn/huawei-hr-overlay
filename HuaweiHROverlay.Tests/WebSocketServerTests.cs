@@ -155,6 +155,14 @@ public sealed class WebSocketServerTests
                 wrongPortWs.ConnectAsync(new Uri($"ws://localhost:{wsPort}/"), CancellationToken.None));
         }
 
+        // IPv6 literal origin ([::1]) must be rejected because listeners do not bind IPv6 literals.
+        using (var ipv6OriginWs = new ClientWebSocket())
+        {
+            ipv6OriginWs.Options.SetRequestHeader("Origin", $"http://[::1]:{httpPort}");
+            await Assert.ThrowsAsync<WebSocketException>(() =>
+                ipv6OriginWs.ConnectAsync(new Uri($"ws://localhost:{wsPort}/"), CancellationToken.None));
+        }
+
         // Invalid device query must be rejected.
         using (var badDeviceWs = new ClientWebSocket())
         {
@@ -165,7 +173,7 @@ public sealed class WebSocketServerTests
 
         Assert.Equal(0, server.ClientCount);
 
-        // Legitimate local overlay origin succeeds.
+        // Legitimate local overlay origins (localhost and 127.0.0.1) succeed.
         using (var validWs = new ClientWebSocket())
         {
             validWs.Options.SetRequestHeader("Origin", $"http://localhost:{httpPort}");
@@ -175,6 +183,17 @@ public sealed class WebSocketServerTests
             await server.BroadcastAsync("BAND9", "{\"bpm\":91}");
             string msg = await ReceiveTextAsync(validWs, TimeSpan.FromSeconds(2));
             Assert.Contains("\"bpm\":91", msg);
+        }
+
+        using (var ipv4OriginWs = new ClientWebSocket())
+        {
+            ipv4OriginWs.Options.SetRequestHeader("Origin", $"http://127.0.0.1:{httpPort}");
+            await ipv4OriginWs.ConnectAsync(new Uri($"ws://127.0.0.1:{wsPort}/?device=BAND9"), CancellationToken.None);
+            await WaitUntilAsync(() => server.ClientCount == 1, TimeSpan.FromSeconds(2));
+
+            await server.BroadcastAsync("BAND9", "{\"bpm\":93}");
+            string msg = await ReceiveTextAsync(ipv4OriginWs, TimeSpan.FromSeconds(2));
+            Assert.Contains("\"bpm\":93", msg);
         }
     }
 

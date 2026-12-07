@@ -58,13 +58,15 @@ Ensure BlueZ is active (`sudo systemctl enable --now bluetooth`):
   ```
 
 ### macOS (Apple Silicon & Intel)
-1. Download `HuaweiHROverlay-vX.Y.Z-macos-arm64.dmg` (M1/M2/M3/M4) or `HuaweiHROverlay-vX.Y.Z-macos-x64.dmg` (Intel).
+1. Download `HuaweiHROverlay-vX.Y.Z-macos-arm64.dmg` (M1/M2/M3/M4) or `HuaweiHROverlay-vX.Y.Z-macos-x64.dmg` (Intel) and verify its SHA-256 checksum against `SHA256SUMS.txt` (`shasum -a 256 -c SHA256SUMS.txt --ignore-missing`).
 2. Open the DMG and drag **Huawei HR Overlay.app** to **Applications**.
-3. **Code Signing / Gatekeeper Note:** Release builds are open-source and ad-hoc signed without a paid Apple Developer ID or Apple notarization. If macOS Gatekeeper blocks first launch, run once:
+3. **macOS Gatekeeper & Signing Note:** Release builds are open-source and ad-hoc signed without a paid Apple Developer ID or Apple notarization, so Gatekeeper blocks double-clicking the app on first launch. After verifying the checksum, open it via Finder: **Control-click (or right-click) `Huawei HR Overlay.app` → Open → Open** (on newer macOS versions, also confirm under **System Settings → Privacy & Security → Open Anyway**). Only if a terminal command is necessary after checksum verification, remove solely the quarantine attribute:
    ```bash
-   xattr -cr "/Applications/Huawei HR Overlay.app"
+   xattr -d com.apple.quarantine "/Applications/Huawei HR Overlay.app"
    ```
 4. Grant **Bluetooth** access when macOS prompts on first scan (**System Settings → Privacy & Security → Bluetooth**).
+
+> **macOS Minimum Version Note:** Minimum supported macOS version remains **unverified** on physical macOS hardware. Official `.NET 10` support covers **macOS 15+** and Avalonia 11.3 targets **macOS 14+** (while `Info.plist` sets `LSMinimumSystemVersion` to `12.0` to match the `.NET 10` Mach-O `apphost` binary floor).
 
 > **Built-in GitHub Updater:** The app checks `fishuvn/huawei-hr-overlay` releases automatically on launch (or via **Check Updates**), selects the matching package/binary for your OS & architecture, and verifies SHA-256 checksums.
 
@@ -117,7 +119,7 @@ We distinguish clearly between hardware tested directly and devices expected to 
 | **Standard BLE GATT Protocol** | 8-bit & 16-bit GATT `0x2A37` HR packet parsing | **Verified by automated tests** | Tested across valid, boundary, and malformed payloads |
 | **Windows 10/11 (WinRT BLE)** | Huawei Watch / Band with *HR Data Broadcast* | **Implemented & compiled (`win-x64`)** | Original primary platform; requires Windows BT 4.0+/5.0+ adapter |
 | **Linux (BlueZ over D-Bus)** | Debian 12/13, Ubuntu, Arch, Fedora | **Compiled & unit-tested; physical watch test pending** | Uses standard `org.bluez` System D-Bus; community verification open in Issue #1 |
-| **macOS (CoreBluetooth)** | Apple Silicon (`arm64`) & Intel (`x64`) | **Compiled (`osx-arm64`, `osx-x64`); physical watch test pending** | In-process Objective-C CoreBluetooth bridge; requires Bluetooth TCC permission |
+| **macOS (CoreBluetooth)** | Apple Silicon (`arm64`) & Intel (`x64`) | **Compiled (`osx-arm64`, `osx-x64`); minimum macOS version & physical watch test unverified** | In-process Objective-C CoreBluetooth bridge; .NET 10 officially supports macOS 15+ and Avalonia 11.3 targets macOS 14+; requires Bluetooth TCC permission |
 | **Expected Wearable Support** | Huawei Watch GT2–GT6, Watch Ultimate, Watch Fit 1–5, Band 6–11; Polar H10, Wahoo TICKR, Garmin HRM, Coospo, Magene | **Expected via GATT `0x180D`** | Any sensor broadcasting standard BLE GATT Heart Rate Service `0x180D` / `0x2A37` |
 | **Unsupported** | Watches without BLE GATT `0x180D` broadcast mode | **Not supported** | Proprietary/encrypted-only watch protocols are not used |
 
@@ -125,8 +127,8 @@ We distinguish clearly between hardware tested directly and devices expected to 
 
 ## Local Server & Security Model
 
-- **Loopback-only binding:** Both the HTTP overlay server (`127.0.0.1:8764` / `localhost:8764`) and WebSocket broadcast server (`127.0.0.1:8765` / `localhost:8765`) bind exclusively to loopback and reject non-loopback peers.
-- **Origin enforcement:** Browser WebSocket upgrades and HTTP CORS headers only permit the exact local overlay origin (`http://localhost:8764`, `http://127.0.0.1:8764`, `http://[::1]:8764`) — wildcard `Access-Control-Allow-Origin: *` is never emitted, preventing untrusted websites from reading local telemetry.
+- **Loopback-only binding:** Both the HTTP overlay server (`localhost:8764` / `127.0.0.1:8764`) and WebSocket broadcast server (`localhost:8765` / `127.0.0.1:8765`) bind strictly to local loopback (falling back to `localhost` only on restricted non-admin Windows `HTTP.sys` accounts) and reject non-loopback peers. IPv6 literal listeners (`[::1]`) are not bound.
+- **Origin enforcement:** Browser WebSocket upgrades and HTTP CORS headers only permit the exact bound local overlay origins (`http://localhost:8764` and `http://127.0.0.1:8764`) — wildcard `Access-Control-Allow-Origin: *` is never emitted and IPv6 literal origins (`http://[::1]:8764`) are rejected to match actual listener bindings.
 - **Native/local non-browser clients:** WebSocket connections with no `Origin` header (such as local CLI scripts or custom native tools) are deliberately permitted on loopback.
 - **Input validation:** Device identifiers in `/overlay/<ID>`, `/status?device=<ID>`, and `ws://localhost:8765/?device=<ID>` are strictly validated (`[A-Za-z0-9_-]{1,64}`), returning `400 Bad Request` on invalid input.
 
@@ -141,8 +143,9 @@ We distinguish clearly between hardware tested directly and devices expected to 
   - Check the Bluetooth daemon: `sudo systemctl status bluetooth` and `bluetoothctl power on`.
   - Ensure your user has standard desktop D-Bus access (no `sudo` required on standard Debian/Arch/Fedora desktop sessions).
 - **macOS blocks launch or Bluetooth:**
-  - Run `xattr -cr "/Applications/Huawei HR Overlay.app"` once for ad-hoc signed builds.
-  - Enable access in **System Settings → Privacy & Security → Bluetooth**.
+  - Verify the download against `SHA256SUMS.txt`, then open **Huawei HR Overlay.app** in Finder with **Control-click → Open → Open** (or **System Settings → Privacy & Security → Open Anyway**).
+  - If a terminal step is needed after verifying the checksum, remove only the quarantine attribute: `xattr -d com.apple.quarantine "/Applications/Huawei HR Overlay.app"`.
+  - Enable Bluetooth access in **System Settings → Privacy & Security → Bluetooth**.
 - **OBS shows "Port conflict" or cannot connect:**
   - Check whether another application is using TCP ports `8764` (HTTP) or `8765` (WebSocket).
 - **Overlay shows `STALE` or `RECONNECTING`:**

@@ -79,7 +79,7 @@ This release focuses on making Huawei HR Overlay more dependable for continuous 
 ### Security
 
 - Bound both local HTTP (`8764`) and WebSocket (`8765`) servers strictly to loopback (`localhost` / `127.0.0.1`) and rejected non-loopback remote endpoints with `403 Forbidden`.
-- Removed wildcard `Access-Control-Allow-Origin: *` from HTTP responses; CORS headers are now only echoed for exact validated local overlay origins (`http://localhost:8764`, `http://127.0.0.1:8764`, `http://[::1]:8764`).
+- Removed wildcard `Access-Control-Allow-Origin: *` from HTTP responses; CORS headers are now only echoed for exact validated local loopback origins (`http://localhost:8764`, `http://127.0.0.1:8764`), matching the actual HTTP and WebSocket listener bindings (IPv6 literal `[::1]` is neither bound nor allowed as a browser origin).
 - Enforced `Origin` validation on WebSocket upgrades so untrusted web pages are rejected with `403 Forbidden`, while deliberately permitting loopback non-browser native clients that omit the `Origin` header.
 - Added strict device identifier validation (`[A-Za-z0-9_-]{1,64}`) on `/overlay/<ID>`, `/status?device=<ID>`, and `ws://localhost:8765/?device=<ID>`, returning `400 Bad Request` on invalid input, `404 Not Found` on unknown routes, and `405 Method Not Allowed` on unsupported HTTP methods.
 - Added `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer` headers and ensured internal exception details are never leaked in HTTP error responses.
@@ -115,7 +115,8 @@ This release focuses on making Huawei HR Overlay more dependable for continuous 
 - **Illustrative Heartbeat Waveform:** The animated waveform is a visual pulse representation synced to BPM, **not** a medical or diagnostic ECG.
 - **Windows Lite Runtime Requirement:** `HuaweiHROverlay-v2.1.0-win-x64-lite.exe` is framework-dependent and now requires the **.NET 10 Runtime** (upgraded from .NET 8 in v2.0.0).
 - **Self-Contained Packages:** The Windows Full executable (`win-x64.exe`), Linux packages (`.deb`, `.rpm`, `.tar.gz`, `PKGBUILD`), and macOS disk images (`macos-arm64.dmg`, `macos-x64.dmg`) are published self-contained and bundle the required `.NET 10` runtime. Linux packages still require system `bluez`, `fontconfig`, and `libx11`.
-- **macOS Gatekeeper:** macOS `.dmg` releases remain ad-hoc signed without a paid Apple Developer ID or Apple notarization; run `xattr -cr "/Applications/Huawei HR Overlay.app"` once if blocked on first launch.
+- **macOS Minimum Version:** Minimum supported macOS version remains **unverified** on physical macOS hardware. Official `.NET 10` OS support covers **macOS 15 (Sequoia) and newer**, and Avalonia 11.3 targets **macOS 14+**; the bundle's `Info.plist` sets `LSMinimumSystemVersion` to `12.0` solely to match the `.NET 10` Mach-O `apphost` binary floor (`minos 12.0`), not as a verified macOS 12 compatibility claim.
+- **macOS Gatekeeper:** Release `.dmg` builds are open-source and ad-hoc signed without a paid Apple Developer ID or Apple notarization, so macOS Gatekeeper quarantines downloaded copies on first launch. First verify the download's SHA-256 checksum against `SHA256SUMS.txt`, then open the app in Finder via **Control-click → Open → Open** (or **System Settings → Privacy & Security → Open Anyway**). Only if a terminal step is needed after verifying the checksum, remove solely the quarantine flag with `xattr -d com.apple.quarantine "/Applications/Huawei HR Overlay.app"` (do not clear all extended attributes).
 - **Existing Configurations:** OBS Studio Browser Source URLs stored in your OBS scenes remain fully compatible. Huawei HR Overlay does not store persistent local settings files on disk, so no settings migration is required.
 
 ---

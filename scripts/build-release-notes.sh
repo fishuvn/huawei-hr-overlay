@@ -136,13 +136,16 @@ ${TRIMMED_BODY}
 | **Debian / Ubuntu / Mint** | \`HuaweiHROverlay-${TAG}-linux-x64.deb\` | Self-contained (.NET 10 bundled; requires \`bluez\`, \`libfontconfig1\`, \`libx11-6\`) — \`sudo apt install ./HuaweiHROverlay-${TAG}-linux-x64.deb\` |
 | **Fedora / RHEL / Nobara** | \`HuaweiHROverlay-${TAG}-linux-x64.rpm\` | Self-contained (.NET 10 bundled; requires \`bluez\`, \`fontconfig\`, \`libX11\`) — \`sudo dnf install ./HuaweiHROverlay-${TAG}-linux-x64.rpm\` |
 | **Arch Linux / Portable Linux** | \`HuaweiHROverlay-${TAG}-linux-x64.tar.gz\` & \`PKGBUILD\` | Self-contained (.NET 10 bundled) — extract & run \`./install.sh\`, or \`makepkg -si\` with \`PKGBUILD\` |
-| **macOS (Apple Silicon M1–M4)** | \`HuaweiHROverlay-${TAG}-macos-arm64.dmg\` | Self-contained (.NET 10 bundled, macOS 12+) — drag \`Huawei HR Overlay.app\` to Applications |
-| **macOS (Intel)** | \`HuaweiHROverlay-${TAG}-macos-x64.dmg\` | Self-contained (.NET 10 bundled, macOS 12+) — drag \`Huawei HR Overlay.app\` to Applications |
+| **macOS (Apple Silicon M1–M4)** | \`HuaweiHROverlay-${TAG}-macos-arm64.dmg\` | Self-contained (.NET 10 bundled; min macOS unverified — .NET 10 supports macOS 15+, Avalonia targets 14+) — drag \`Huawei HR Overlay.app\` to Applications |
+| **macOS (Intel)** | \`HuaweiHROverlay-${TAG}-macos-x64.dmg\` | Self-contained (.NET 10 bundled; min macOS unverified — .NET 10 supports macOS 15+, Avalonia targets 14+) — drag \`Huawei HR Overlay.app\` to Applications |
 
-> **macOS Gatekeeper Note:** Release builds are open-source and ad-hoc signed without a paid Apple Developer ID or notarization. If macOS blocks first launch, run once:
-> \`\`\`bash
-> xattr -cr "/Applications/Huawei HR Overlay.app"
-> \`\`\`
+> **macOS Gatekeeper Note:** Release builds are open-source and ad-hoc signed without a paid Apple Developer ID or Apple notarization, so macOS Gatekeeper quarantines downloaded apps on first launch.
+> 1. Verify the downloaded \`.dmg\` SHA-256 checksum against \`SHA256SUMS.txt\` first.
+> 2. Open the app in Finder using **Control-click → Open → Open** (or **System Settings → Privacy & Security → Open Anyway**).
+> 3. Only if a terminal command is needed after verifying the checksum, remove solely the quarantine attribute (do not clear all extended attributes):
+>    \`\`\`bash
+>    xattr -d com.apple.quarantine "/Applications/Huawei HR Overlay.app"
+>    \`\`\`
 
 ## SHA-256 Checksum Verification
 

@@ -21,7 +21,7 @@ public class WebSocketServer : IAsyncDisposable
     public const int DefaultClientQueueCapacity = 8;
     private static readonly TimeSpan DefaultSendTimeout = TimeSpan.FromSeconds(5);
 
-    private readonly HttpListener _listener = new();
+    private HttpListener? _listener;
     private readonly ConcurrentDictionary<long, ClientSession> _clients = new();
     private readonly int _clientQueueCapacity;
     private readonly int _allowedHttpPort;
@@ -33,6 +33,7 @@ public class WebSocketServer : IAsyncDisposable
 
     public int ListeningPort { get; }
     public int AllowedHttpPort => _allowedHttpPort;
+    public bool IsIpv4LiteralBound { get; private set; }
     public string Uri => $"ws://localhost:{ListeningPort}/";
     public int ClientCount => _clients.Count;
 
@@ -63,9 +64,8 @@ public class WebSocketServer : IAsyncDisposable
             throw new ObjectDisposedException(nameof(WebSocketServer));
 
         _cts = new CancellationTokenSource();
-        _listener.Prefixes.Add($"http://localhost:{ListeningPort}/");
-        _listener.Prefixes.Add($"http://127.0.0.1:{ListeningPort}/");
-        _listener.Start();
+        _listener = LocalServerSecurity.StartLoopbackListener(ListeningPort, out bool boundIpv4);
+        IsIpv4LiteralBound = boundIpv4;
         _acceptLoop = AcceptLoopAsync(_cts.Token);
     }
 
@@ -97,10 +97,13 @@ public class WebSocketServer : IAsyncDisposable
 
     private async Task AcceptLoopAsync(CancellationToken ct)
     {
+        var listener = _listener;
+        if (listener == null) return;
+
         while (!ct.IsCancellationRequested)
         {
             HttpListenerContext ctx;
-            try { ctx = await _listener.GetContextAsync().ConfigureAwait(false); }
+            try { ctx = await listener.GetContextAsync().ConfigureAwait(false); }
             catch { break; }
 
             if (!LocalServerSecurity.IsLoopbackRemoteEndpoint(ctx.Request.RemoteEndPoint?.Address))
@@ -241,7 +244,8 @@ public class WebSocketServer : IAsyncDisposable
 
         _cts?.Cancel();
         // Stop first: a pending GetContextAsync only unblocks when the listener stops.
-        try { _listener.Stop(); } catch { }
+        try { _listener?.Stop(); } catch { }
+        try { _listener?.Close(); } catch { }
 
         if (_acceptLoop != null)
         {

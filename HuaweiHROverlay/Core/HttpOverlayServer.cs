@@ -48,7 +48,7 @@ public class HttpOverlayServer : IAsyncDisposable
         WriteIndented = false
     };
 
-    private readonly HttpListener _listener = new();
+    private HttpListener? _listener;
     private readonly object _stateLock = new();
     private readonly Dictionary<string, DeviceSnapshot> _devices = new(StringComparer.OrdinalIgnoreCase);
     private readonly Func<DateTime> _utcNow;
@@ -60,6 +60,7 @@ public class HttpOverlayServer : IAsyncDisposable
 
     public const int Port = 8764;
     public int ListeningPort { get; }
+    public bool IsIpv4LiteralBound { get; private set; }
     public string OverlayUrl => $"http://localhost:{ListeningPort}/";
 
     public HttpOverlayServer(
@@ -76,9 +77,8 @@ public class HttpOverlayServer : IAsyncDisposable
     {
         _cachedHtml = LoadEmbeddedOverlay();
         _cts = new CancellationTokenSource();
-        _listener.Prefixes.Add($"http://localhost:{ListeningPort}/");
-        _listener.Prefixes.Add($"http://127.0.0.1:{ListeningPort}/");
-        _listener.Start();
+        _listener = LocalServerSecurity.StartLoopbackListener(ListeningPort, out bool boundIpv4);
+        IsIpv4LiteralBound = boundIpv4;
         _serveLoop = ServeLoopAsync(_cts.Token);
     }
 
@@ -168,10 +168,13 @@ public class HttpOverlayServer : IAsyncDisposable
 
     private async Task ServeLoopAsync(CancellationToken ct)
     {
+        var listener = _listener;
+        if (listener == null) return;
+
         while (!ct.IsCancellationRequested)
         {
             HttpListenerContext ctx;
-            try { ctx = await _listener.GetContextAsync().ConfigureAwait(false); }
+            try { ctx = await listener.GetContextAsync().ConfigureAwait(false); }
             catch { break; }
 
             _ = Task.Run(() => HandleRequest(ctx), ct);
@@ -432,7 +435,8 @@ public class HttpOverlayServer : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         _cts?.Cancel();
-        try { _listener.Stop(); } catch { }
+        try { _listener?.Stop(); } catch { }
+        try { _listener?.Close(); } catch { }
         if (_serveLoop != null)
         {
             try { await _serveLoop.ConfigureAwait(false); } catch { }

@@ -36,14 +36,14 @@ public sealed class HttpOverlayServerTests
     [Theory]
     [InlineData("http://localhost:8764", 8764, false, true)]
     [InlineData("http://127.0.0.1:8764", 8764, false, true)]
-    [InlineData("http://[::1]:8764", 8764, false, true)]
+    [InlineData("http://[::1]:8764", 8764, false, false)]
     [InlineData("https://evil.example", 8764, false, false)]
     [InlineData("http://localhost:9999", 8764, false, false)]
     [InlineData("http://localhost.evil.com:8764", 8764, false, false)]
     [InlineData("https://localhost:8764", 8764, false, false)]
     [InlineData(null, 8764, true, true)]
     [InlineData(null, 8764, false, false)]
-    public void IsAllowedOrigin_ValidatesLoopbackAndPort(string? origin, int port, bool allowMissing, bool expected)
+    public void IsAllowedOrigin_ValidatesBoundLoopbackHostsAndPort(string? origin, int port, bool allowMissing, bool expected)
     {
         Assert.Equal(expected, LocalServerSecurity.IsAllowedOrigin(origin, port, allowMissing));
     }
@@ -76,12 +76,25 @@ public sealed class HttpOverlayServerTests
         Assert.Equal(HttpStatusCode.OK, evilRes.StatusCode);
         Assert.False(evilRes.Headers.Contains("Access-Control-Allow-Origin"));
 
-        // GET /status with trusted local Origin -> echoes exact origin (never *)
+        // GET /status with IPv6 literal Origin ([::1]) -> NO Access-Control-Allow-Origin header (not bound)
+        using var ipv6OriginReq = new HttpRequestMessage(HttpMethod.Get, "/status?device=A4C138F12345");
+        ipv6OriginReq.Headers.Add("Origin", $"http://[::1]:{port}");
+        using var ipv6OriginRes = await http.SendAsync(ipv6OriginReq);
+        Assert.Equal(HttpStatusCode.OK, ipv6OriginRes.StatusCode);
+        Assert.False(ipv6OriginRes.Headers.Contains("Access-Control-Allow-Origin"));
+
+        // GET /status with trusted local Origin (localhost and 127.0.0.1) -> echoes exact origin (never *)
         using var localReq = new HttpRequestMessage(HttpMethod.Get, "/status?device=A4C138F12345");
         localReq.Headers.Add("Origin", $"http://localhost:{port}");
         using var localRes = await http.SendAsync(localReq);
         Assert.Equal(HttpStatusCode.OK, localRes.StatusCode);
         Assert.Equal($"http://localhost:{port}", localRes.Headers.GetValues("Access-Control-Allow-Origin").Single());
+
+        using var ipv4Req = new HttpRequestMessage(HttpMethod.Get, "/status?device=A4C138F12345");
+        ipv4Req.Headers.Add("Origin", $"http://127.0.0.1:{port}");
+        using var ipv4Res = await http.SendAsync(ipv4Req);
+        Assert.Equal(HttpStatusCode.OK, ipv4Res.StatusCode);
+        Assert.Equal($"http://127.0.0.1:{port}", ipv4Res.Headers.GetValues("Access-Control-Allow-Origin").Single());
 
         using var doc = JsonDocument.Parse(await localRes.Content.ReadAsStringAsync());
         Assert.Equal(98, doc.RootElement.GetProperty("bpm").GetInt32());
@@ -119,5 +132,17 @@ public sealed class HttpOverlayServerTests
         optReq.Headers.Add("Origin", "https://attacker.example");
         using var optRes = await http.SendAsync(optReq);
         Assert.Equal(HttpStatusCode.Forbidden, optRes.StatusCode);
+
+        // IPv6 literal ([::1]) is not bound by HttpOverlayServer and must not return 200 OK.
+        using var ipv6Client = new HttpClient { Timeout = TimeSpan.FromSeconds(2) };
+        try
+        {
+            using var ipv6Res = await ipv6Client.GetAsync($"http://[::1]:{port}/status");
+            Assert.NotEqual(HttpStatusCode.OK, ipv6Res.StatusCode);
+        }
+        catch (HttpRequestException)
+        {
+            // Expected: listener is not bound to IPv6 literal [::1].
+        }
     }
 }
