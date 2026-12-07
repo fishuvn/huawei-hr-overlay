@@ -85,10 +85,12 @@ public sealed class ConnectedDeviceVm : INotifyPropertyChanged
 {
     private int _bpm;
     private bool _isReconnecting;
+    private bool _isStale;
     private bool _isHero;
     private string _copyButtonLabel = "Copy URL";
     private long _sumBpm;
     private int _sampleCount;
+    private DateTime? _lastReadingUtc;
 
     public string Id { get; init; } = "";
     public string Name { get; init; } = "";
@@ -98,25 +100,104 @@ public sealed class ConnectedDeviceVm : INotifyPropertyChanged
     public int MinBpm { get; private set; }
     public int MaxBpm { get; private set; }
     public int AvgBpm => _sampleCount > 0 ? (int)Math.Round((double)_sumBpm / _sampleCount) : 0;
+    public DateTime? LastReadingUtc => _lastReadingUtc;
+    public bool IsStale => _isStale;
+
+    public string TelemetryState => TelemetryFreshness.ResolveState(
+        connected: !_isReconnecting,
+        isReconnecting: _isReconnecting,
+        bpm: _bpm,
+        lastReadingUtc: _lastReadingUtc,
+        nowUtc: _isStale && _lastReadingUtc.HasValue
+            ? _lastReadingUtc.Value + TelemetryFreshness.DefaultStaleThreshold + TimeSpan.FromSeconds(1)
+            : DateTime.UtcNow);
 
     public int Bpm
     {
         get => _bpm;
-        set
+        set => ApplyReading(value, DateTime.UtcNow);
+    }
+
+    public void ApplyReading(int bpm, DateTime timestampUtc)
+    {
+        _bpm = bpm;
+        _isReconnecting = false;
+        _isStale = false;
+        if (bpm > 0)
         {
-            _bpm = value;
-            if (value > 0)
-            {
-                MinBpm = MinBpm == 0 ? value : Math.Min(MinBpm, value);
-                MaxBpm = Math.Max(MaxBpm, value);
-                _sumBpm += value;
-                _sampleCount++;
-                if (History.Count >= 45) History.RemoveAt(0);
-                History.Add(value);
-            }
-            Notify(nameof(BpmDisplay));
-            Notify(nameof(BpmBrush));
+            _lastReadingUtc = timestampUtc;
+            MinBpm = MinBpm == 0 ? bpm : Math.Min(MinBpm, bpm);
+            MaxBpm = Math.Max(MaxBpm, bpm);
+            _sumBpm += bpm;
+            _sampleCount++;
+            if (History.Count >= 45) History.RemoveAt(0);
+            History.Add(bpm);
         }
+        else
+        {
+            _lastReadingUtc = null;
+        }
+        Notify(nameof(Bpm));
+        Notify(nameof(BpmDisplay));
+        Notify(nameof(BpmBrush));
+        Notify(nameof(SubtitleText));
+        Notify(nameof(StateDotBrush));
+        Notify(nameof(IsReconnecting));
+        Notify(nameof(IsStale));
+    }
+
+    /// <summary>
+    /// Clears the live BPM display while preserving Min/Avg/Max/History when signal drops.
+    /// </summary>
+    public void MarkReconnecting()
+    {
+        _isReconnecting = true;
+        _isStale = false;
+        _bpm = 0;
+        _lastReadingUtc = null;
+        Notify(nameof(IsReconnecting));
+        Notify(nameof(IsStale));
+        Notify(nameof(Bpm));
+        Notify(nameof(BpmDisplay));
+        Notify(nameof(BpmBrush));
+        Notify(nameof(SubtitleText));
+        Notify(nameof(StateDotBrush));
+    }
+
+    /// <summary>
+    /// Transitions from reconnecting to connected-waiting without showing stale pre-drop BPM as live.
+    /// </summary>
+    public void MarkReconnectedAwaitingPulse()
+    {
+        _isReconnecting = false;
+        _isStale = false;
+        _bpm = 0;
+        _lastReadingUtc = null;
+        Notify(nameof(IsReconnecting));
+        Notify(nameof(IsStale));
+        Notify(nameof(Bpm));
+        Notify(nameof(BpmDisplay));
+        Notify(nameof(BpmBrush));
+        Notify(nameof(SubtitleText));
+        Notify(nameof(StateDotBrush));
+    }
+
+    /// <summary>
+    /// Evaluates whether the last live reading has gone stale. Returns true when state changed.
+    /// </summary>
+    public bool RefreshFreshness(DateTime nowUtc, TimeSpan? threshold = null)
+    {
+        bool staleNow = !_isReconnecting
+            && _bpm > 0
+            && TelemetryFreshness.IsStale(_lastReadingUtc, nowUtc, threshold);
+
+        if (_isStale == staleNow) return false;
+        _isStale = staleNow;
+        Notify(nameof(IsStale));
+        Notify(nameof(SubtitleText));
+        Notify(nameof(StateDotBrush));
+        Notify(nameof(BpmBrush));
+        return true;
     }
 
     public bool IsReconnecting
@@ -124,9 +205,8 @@ public sealed class ConnectedDeviceVm : INotifyPropertyChanged
         get => _isReconnecting;
         set
         {
-            _isReconnecting = value;
-            Notify(nameof(SubtitleText));
-            Notify(nameof(StateDotBrush));
+            if (value) MarkReconnecting();
+            else MarkReconnectedAwaitingPulse();
         }
     }
 
@@ -135,6 +215,7 @@ public sealed class ConnectedDeviceVm : INotifyPropertyChanged
         get => _isHero;
         set
         {
+            if (_isHero == value) return;
             _isHero = value;
             Notify(nameof(IsHero));
             Notify(nameof(RowBorderBrush));
@@ -144,24 +225,37 @@ public sealed class ConnectedDeviceVm : INotifyPropertyChanged
     public string CopyButtonLabel
     {
         get => _copyButtonLabel;
-        set { _copyButtonLabel = value; Notify(nameof(CopyButtonLabel)); }
+        set
+        {
+            if (_copyButtonLabel == value) return;
+            _copyButtonLabel = value;
+            Notify(nameof(CopyButtonLabel));
+        }
     }
 
-    public string BpmDisplay => _bpm > 0 ? _bpm.ToString() : "--";
+    public string BpmDisplay => (!_isReconnecting && _bpm > 0) ? _bpm.ToString() : "--";
 
     public string SubtitleText => _isReconnecting
         ? $"ID {Id}  ·  Signal lost — reconnecting…"
-        : (IsSimulated ? "Simulated HR stream  ·  ID SIM" : $"ID {Id}  ·  Streaming live");
+        : (_isStale
+            ? $"ID {Id}  ·  Signal stale — waiting for fresh pulse…"
+            : (_bpm <= 0
+                ? $"ID {Id}  ·  Connected — awaiting pulse…"
+                : (IsSimulated ? "Simulated HR stream  ·  ID SIM" : $"ID {Id}  ·  Streaming live")));
 
     public IBrush RowBorderBrush => _isHero
         ? new SolidColorBrush(Color.FromArgb(0x70, 0x38, 0xBD, 0xF8))
         : new SolidColorBrush(Color.FromRgb(0x24, 0x2A, 0x3E));
 
-    public IBrush StateDotBrush => _isReconnecting
+    public IBrush StateDotBrush => _isReconnecting || _isStale
         ? new SolidColorBrush(Color.FromRgb(0xF5, 0x9E, 0x0B))
-        : new SolidColorBrush(Color.FromRgb(0x22, 0xC5, 0x5E));
+        : (_bpm > 0
+            ? new SolidColorBrush(Color.FromRgb(0x22, 0xC5, 0x5E))
+            : new SolidColorBrush(Color.FromRgb(0x38, 0xBD, 0xF8)));
 
-    public IBrush BpmBrush => MainWindow.GetZoneBrush(_bpm);
+    public IBrush BpmBrush => _isStale
+        ? new SolidColorBrush(Color.FromRgb(0x94, 0xA3, 0xB8))
+        : MainWindow.GetZoneBrush(_bpm);
 
     public void ResetStats()
     {
@@ -196,6 +290,8 @@ public partial class MainWindow : Window
 
     private const string SimDeviceId = "SIM";
     private DispatcherTimer? _simTimer;
+    private DispatcherTimer? _freshnessTimer;
+    private long _simSequence;
     private readonly Random _rng = new();
     private int _simBpm = 76;
     private int _simDir = 1;
@@ -265,8 +361,25 @@ public partial class MainWindow : Window
 
         RefreshObsUrlBox();
 
+        _freshnessTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
+        _freshnessTimer.Tick += OnFreshnessTick;
+        _freshnessTimer.Start();
+
         await Task.Delay(1500);
         await CheckForUpdatesInternalAsync(userInitiated: false);
+    }
+
+    private void OnFreshnessTick(object? sender, EventArgs e)
+    {
+        DateTime now = DateTime.UtcNow;
+        bool heroChanged = false;
+        foreach (var vm in _connected)
+        {
+            if (vm.RefreshFreshness(now) && vm == _heroDevice)
+                heroChanged = true;
+        }
+        if (heroChanged)
+            RefreshHeroTelemetry();
     }
 
     // ── GitHub Updater ────────────────────────────────────────────────────
@@ -417,13 +530,12 @@ public partial class MainWindow : Window
         var vm = _connected.FirstOrDefault(c => c.Id == reading.DeviceId);
         if (vm != null)
         {
-            vm.IsReconnecting = false;
-            vm.Bpm = reading.Bpm;
+            vm.ApplyReading(reading.Bpm, reading.Timestamp);
         }
         if (vm != null && vm == _heroDevice)
             RefreshHeroTelemetry();
 
-        _httpServer?.UpdateBpm(reading.DeviceId, reading.Bpm, true, reading.DeviceName);
+        _httpServer?.UpdateBpm(reading.DeviceId, reading.Bpm, true, reading.DeviceName, reading.Sequence);
         _ = _wsServer?.BroadcastAsync(reading.DeviceId, reading.ToJson());
     }
 
@@ -524,9 +636,16 @@ public partial class MainWindow : Window
 
     private void OnSessionRemoved(string deviceId, string deviceName)
     {
-        _httpServer?.UpdateBpm(deviceId, 0, false, deviceName);
+        _httpServer?.UpdateConnectionState(deviceId, connected: false, isReconnecting: false, deviceName);
         _ = _wsServer?.BroadcastAsync(deviceId,
-            new HeartRateReading { Bpm = 0, Connected = false, DeviceId = deviceId, DeviceName = deviceName }.ToJson());
+            new HeartRateReading
+            {
+                Bpm = 0,
+                Connected = false,
+                DeviceId = deviceId,
+                DeviceName = deviceName,
+                State = TelemetryStates.Disconnected
+            }.ToJson());
 
         var vm = _connected.FirstOrDefault(c => c.Id == deviceId);
         if (vm != null) _connected.Remove(vm);
@@ -552,12 +671,34 @@ public partial class MainWindow : Window
         var vm = _connected.FirstOrDefault(c => c.Id == state.DeviceId);
         if (vm != null)
         {
-            vm.IsReconnecting = state.IsReconnecting;
             if (state.IsReconnecting)
             {
-                _httpServer?.UpdateBpm(state.DeviceId, 0, false, state.DeviceName);
+                vm.MarkReconnecting();
+                _httpServer?.UpdateConnectionState(state.DeviceId, connected: false, isReconnecting: true, state.DeviceName);
                 _ = _wsServer?.BroadcastAsync(state.DeviceId,
-                    new HeartRateReading { Bpm = 0, Connected = false, DeviceId = state.DeviceId, DeviceName = state.DeviceName }.ToJson());
+                    new HeartRateReading
+                    {
+                        Bpm = 0,
+                        Connected = false,
+                        DeviceId = state.DeviceId,
+                        DeviceName = state.DeviceName,
+                        State = TelemetryStates.Reconnecting
+                    }.ToJson());
+            }
+            else
+            {
+                // Connected again, but wait for a fresh BPM measurement before presenting live BPM.
+                vm.MarkReconnectedAwaitingPulse();
+                _httpServer?.UpdateConnectionState(state.DeviceId, connected: true, isReconnecting: false, state.DeviceName);
+                _ = _wsServer?.BroadcastAsync(state.DeviceId,
+                    new HeartRateReading
+                    {
+                        Bpm = 0,
+                        Connected = true,
+                        DeviceId = state.DeviceId,
+                        DeviceName = state.DeviceName,
+                        State = TelemetryStates.Waiting
+                    }.ToJson());
             }
         }
         UpdateHeaderConnectionBadge();
@@ -821,13 +962,24 @@ public partial class MainWindow : Window
         if (_simBpm <= 58  || _rng.Next(0, 9) == 0) _simDir = 1;
         _simBpm = Math.Clamp(_simBpm, 54, 182);
 
+        long seq = ++_simSequence;
+        var now = DateTime.UtcNow;
         var vm = _connected.FirstOrDefault(c => c.Id == SimDeviceId);
-        if (vm != null) vm.Bpm = _simBpm;
+        if (vm != null) vm.ApplyReading(_simBpm, now);
         if (_heroDevice?.Id == SimDeviceId) RefreshHeroTelemetry();
 
-        _httpServer?.UpdateBpm(SimDeviceId, _simBpm, true, "Simulator");
+        _httpServer?.UpdateBpm(SimDeviceId, _simBpm, true, "Simulator", seq);
         _ = _wsServer?.BroadcastAsync(SimDeviceId,
-            new HeartRateReading { Bpm = _simBpm, Connected = true, DeviceId = SimDeviceId, DeviceName = "Simulator" }.ToJson());
+            new HeartRateReading
+            {
+                Bpm = _simBpm,
+                Connected = true,
+                Timestamp = now,
+                DeviceId = SimDeviceId,
+                DeviceName = "Simulator",
+                Sequence = seq,
+                State = TelemetryStates.Live
+            }.ToJson());
     }
 
     // ── Hero Telemetry & Sparkline ────────────────────────────────────────
@@ -868,7 +1020,7 @@ public partial class MainWindow : Window
 
         HeroDeviceLabel.Text = _heroDevice.IsReconnecting
             ? $"{_heroDevice.Name} (Reconnecting…)"
-            : _heroDevice.Name;
+            : (_heroDevice.IsStale ? $"{_heroDevice.Name} (Stale)" : _heroDevice.Name);
 
         int bpm = _heroDevice.Bpm;
         StatMinText.Text = _heroDevice.MinBpm > 0 ? _heroDevice.MinBpm.ToString() : "--";
@@ -880,7 +1032,23 @@ public partial class MainWindow : Window
             LiveBpm.Text = "--";
             LiveBpm.Foreground = new SolidColorBrush(Color.FromRgb(0x94, 0xA3, 0xB8));
             ZoneLabel.Text = _heroDevice.IsReconnecting ? "Reconnecting…" : "Awaiting pulse…";
+            ZoneLabel.Foreground = new SolidColorBrush(Color.FromRgb(0xF5, 0x9E, 0x0B));
             ZoneDot.Fill = new SolidColorBrush(Color.FromRgb(0xF5, 0x9E, 0x0B));
+            ZonePillBorder.Background = new SolidColorBrush(Color.FromArgb(0x24, 0xF5, 0x9E, 0x0B));
+            RenderSparkline(_heroDevice.History, Color.FromRgb(0x94, 0xA3, 0xB8));
+            return;
+        }
+
+        if (_heroDevice.IsStale)
+        {
+            LiveBpm.Text = bpm.ToString();
+            var staleBrush = new SolidColorBrush(Color.FromRgb(0x94, 0xA3, 0xB8));
+            var warnBrush = new SolidColorBrush(Color.FromRgb(0xF5, 0x9E, 0x0B));
+            LiveBpm.Foreground = staleBrush;
+            ZoneLabel.Text = "Signal Stale";
+            ZoneLabel.Foreground = warnBrush;
+            ZoneDot.Fill = warnBrush;
+            ZonePillBorder.Background = new SolidColorBrush(Color.FromArgb(0x24, 0xF5, 0x9E, 0x0B));
             RenderSparkline(_heroDevice.History, Color.FromRgb(0x94, 0xA3, 0xB8));
             return;
         }
@@ -1005,6 +1173,7 @@ public partial class MainWindow : Window
     {
         _downloadCts?.Cancel();
         _simTimer?.Stop();
+        _freshnessTimer?.Stop();
         _updater.Dispose();
         if (_ble != null) await _ble.DisposeAsync();
         if (_wsServer != null) await _wsServer.DisposeAsync();

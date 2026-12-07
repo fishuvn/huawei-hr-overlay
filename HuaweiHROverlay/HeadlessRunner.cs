@@ -47,22 +47,56 @@ internal static class HeadlessRunner
 
         ble.HeartRateChanged += (_, r) =>
         {
-            Console.WriteLine($"[{r.DeviceName}] {r.Bpm} BPM");
-            http.UpdateBpm(r.DeviceId, r.Bpm, true, r.DeviceName);
+            Console.WriteLine($"[{r.DeviceName}] {r.Bpm} BPM (seq #{r.Sequence})");
+            http.UpdateBpm(r.DeviceId, r.Bpm, true, r.DeviceName, r.Sequence);
             _ = ws.BroadcastAsync(r.DeviceId, r.ToJson());
+        };
+        ble.SessionReconnectStateChanged += (_, st) =>
+        {
+            http.UpdateConnectionState(st.DeviceId, connected: !st.IsReconnecting, isReconnecting: st.IsReconnecting, st.DeviceName);
+            _ = ws.BroadcastAsync(st.DeviceId, new HeartRateReading
+            {
+                Bpm = 0,
+                Connected = !st.IsReconnecting,
+                DeviceId = st.DeviceId,
+                DeviceName = st.DeviceName,
+                State = st.IsReconnecting ? TelemetryStates.Reconnecting : TelemetryStates.Waiting
+            }.ToJson());
+        };
+        ble.SessionRemoved += (_, s) =>
+        {
+            http.UpdateConnectionState(s.DeviceId, connected: false, isReconnecting: false, s.DeviceName);
+            _ = ws.BroadcastAsync(s.DeviceId, new HeartRateReading
+            {
+                Bpm = 0,
+                Connected = false,
+                DeviceId = s.DeviceId,
+                DeviceName = s.DeviceName,
+                State = TelemetryStates.Disconnected
+            }.ToJson());
         };
 
         if (simulate)
         {
             Console.WriteLine("Simulating heart rate (Ctrl+C to exit)...");
             int bpm = 76, dir = 1;
+            long simSeq = 0;
             while (!cts.IsCancellationRequested)
             {
                 bpm = Math.Clamp(bpm + dir * Random.Shared.Next(1, 5), 56, 178);
                 if (bpm >= 165 || Random.Shared.Next(0, 8) == 0) dir = -1;
                 if (bpm <= 60 || Random.Shared.Next(0, 8) == 0) dir = 1;
-                http.UpdateBpm("SIM", bpm, true, "Simulator");
-                await ws.BroadcastAsync("SIM", new HeartRateReading { Bpm = bpm, Connected = true, DeviceId = "SIM", DeviceName = "Simulator" }.ToJson());
+                long seq = ++simSeq;
+                http.UpdateBpm("SIM", bpm, true, "Simulator", seq);
+                await ws.BroadcastAsync("SIM", new HeartRateReading
+                {
+                    Bpm = bpm,
+                    Connected = true,
+                    DeviceId = "SIM",
+                    DeviceName = "Simulator",
+                    Sequence = seq,
+                    State = TelemetryStates.Live
+                }.ToJson());
                 try { await Task.Delay(1000, cts.Token); } catch (OperationCanceledException) { break; }
             }
             return 0;

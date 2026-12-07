@@ -23,6 +23,7 @@ public sealed class BleHeartRateService : IAsyncDisposable
     {
         public readonly object Sync = new();
         public long Generation;
+        public long Sequence;
         public string DeviceName = string.Empty;
         public IBleGattSession? Session;
         public Task<bool>? InFlightConnect;
@@ -380,11 +381,14 @@ public sealed class BleHeartRateService : IAsyncDisposable
             if (IsDisposed) return;
 
             bool valid;
+            long seq = 0;
             lock (slot.Sync)
             {
                 valid = !IsDisposed
                     && slot.Generation == sessionGen
                     && ReferenceEquals(slot.Session, session);
+                if (valid)
+                    seq = ++slot.Sequence;
             }
             if (!valid) return;
 
@@ -394,7 +398,9 @@ public sealed class BleHeartRateService : IAsyncDisposable
                 Connected = true,
                 Timestamp = DateTime.UtcNow,
                 DeviceId = session.DeviceId,
-                DeviceName = session.DeviceName
+                DeviceName = session.DeviceName,
+                Sequence = seq,
+                State = TelemetryStates.Live
             });
         };
 
