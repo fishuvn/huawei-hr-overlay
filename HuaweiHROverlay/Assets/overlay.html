@@ -131,14 +131,19 @@
   body.theme-pill .bpm-value  { font-size: 34px; }
   body.theme-pill .ecg-wrap   { width: 64px; height: 30px; }
 
-  /* ── Connection States ── */
+  /* ── Connection & Freshness States ── */
   .widget.state-offline,
   .widget.state-waiting {
     border-color: rgba(148, 163, 184, 0.28);
   }
+  .widget.state-reconnecting,
+  .widget.state-stale {
+    border-color: rgba(245, 158, 11, 0.46);
+  }
 
   body.autohide .widget.state-offline,
-  body.autohide .widget.state-waiting {
+  body.autohide .widget.state-waiting,
+  body.autohide .widget.state-reconnecting {
     opacity: 0;
     transform: translateY(6px) scale(0.98);
     pointer-events: none;
@@ -185,9 +190,14 @@
     animation: lub-dub var(--beat-duration) ease-in-out infinite;
   }
   .widget.state-waiting .heart-svg,
-  .widget.state-offline .heart-svg {
+  .widget.state-offline .heart-svg,
+  .widget.state-stale .heart-svg {
     fill: #94a3b8;
     animation: calm-breathe 2.8s ease-in-out infinite;
+  }
+  .widget.state-reconnecting .heart-svg {
+    fill: #f59e0b;
+    animation: calm-breathe 1.6s ease-in-out infinite;
   }
 
   @keyframes lub-dub {
@@ -251,7 +261,9 @@
     transition: transform 0.14s cubic-bezier(0.16, 1, 0.3, 1);
   }
   .widget.state-offline .bpm-value,
-  .widget.state-waiting .bpm-value {
+  .widget.state-waiting .bpm-value,
+  .widget.state-reconnecting .bpm-value,
+  .widget.state-stale .bpm-value {
     color: #cbd5e1;
   }
   .bpm-value.bump {
@@ -281,6 +293,10 @@
     transition: background 0.3s ease;
   }
   .widget.state-waiting .status-dot {
+    background: #38bdf8;
+  }
+  .widget.state-reconnecting .status-dot,
+  .widget.state-stale .status-dot {
     background: #f59e0b;
   }
   .widget.state-offline .status-dot {
@@ -299,11 +315,15 @@
   .widget.state-offline .zone-badge {
     color: #cbd5e1;
   }
+  .widget.state-reconnecting .zone-badge,
+  .widget.state-stale .zone-badge {
+    color: #fcd34d;
+  }
   body.hide-zone .meta-row {
     display: none;
   }
 
-  /* ── Live Cardiac ECG Canvas ── */
+  /* ── Illustrative Heartbeat Waveform Canvas (visual animation, not medical ECG) ── */
   .ecg-wrap {
     width: 86px;
     height: 38px;
@@ -374,7 +394,7 @@
     </div>
   </div>
 
-  <div class="ecg-wrap" aria-hidden="true">
+  <div class="ecg-wrap" aria-hidden="true" title="Illustrative heartbeat waveform">
     <canvas class="ecg-canvas" id="ecgCanvas"></canvas>
   </div>
 
@@ -387,7 +407,7 @@
 <script>
 (() => {
   const params = new URLSearchParams(location.search);
-  const pathMatch = location.pathname.match(/^\/overlay\/([A-Za-z0-9_-]{2,36})\/?$/);
+  const pathMatch = location.pathname.match(/^\/overlay\/([A-Za-z0-9_-]{1,64})\/?$/);
   const DEVICE_ID = (pathMatch ? pathMatch[1] : (params.get('device') || '')).trim().toUpperCase() || null;
 
   const theme = (params.get('theme') || 'glass').toLowerCase();
@@ -400,22 +420,24 @@
     document.body.classList.add('align-' + align);
   }
 
-  const showEcg   = params.get('ecg') !== '0';
-  const showZone  = params.get('zone') !== '0';
-  const showStats = params.get('stats') === '1';
-  const customLbl = (params.get('label') || '').trim();
-  const showName  = params.get('name') === '1' || customLbl.length > 0;
-  const autoHide  = params.get('autohide') === '1';
+  // Keep ?ecg= query parameter name for backward compatibility with existing OBS sources.
+  const showWaveform = params.get('ecg') !== '0';
+  const showZone     = params.get('zone') !== '0';
+  const showStats    = params.get('stats') === '1';
+  const customLbl    = (params.get('label') || '').trim();
+  const showName     = params.get('name') === '1' || customLbl.length > 0;
+  const autoHide     = params.get('autohide') === '1';
 
-  if (!showEcg)  document.body.classList.add('hide-ecg');
-  if (!showZone) document.body.classList.add('hide-zone');
-  if (showStats) document.body.classList.add('show-stats');
-  if (showName)  document.body.classList.add('show-name');
-  if (autoHide)  document.body.classList.add('autohide');
+  if (!showWaveform) document.body.classList.add('hide-ecg');
+  if (!showZone)     document.body.classList.add('hide-zone');
+  if (showStats)     document.body.classList.add('show-stats');
+  if (showName)      document.body.classList.add('show-name');
+  if (autoHide)      document.body.classList.add('autohide');
 
   const WS_URL = 'ws://' + (location.hostname || 'localhost') + ':8765/' +
     (DEVICE_ID ? '?device=' + encodeURIComponent(DEVICE_ID) : '');
   const STATUS_URL = '/status' + (DEVICE_ID ? '?device=' + encodeURIComponent(DEVICE_ID) : '');
+  const STALE_THRESHOLD_MS = 10000;
 
   const widget      = document.getElementById('widget');
   const bpmValue    = document.getElementById('bpmValue');
@@ -433,56 +455,132 @@
   let ws = null;
   let wsOpen = false;
   let currentBpm = 0;
+  let currentState = 'offline';
+  let lastLiveAtMs = 0;
+  let lastSeqByDevice = Object.create(null);
   let minBpm = 0;
   let maxBpm = 0;
   let reconnectTimer = null;
   let bumpTimer = null;
 
   const ZONES = ['zone-rest', 'zone-fat', 'zone-cardio', 'zone-peak'];
-  const STATES = ['state-offline', 'state-waiting', 'state-live'];
+  const STATES = ['state-offline', 'state-waiting', 'state-reconnecting', 'state-stale', 'state-live'];
 
   function setWidgetState(stateName, badgeText) {
+    currentState = stateName.replace(/^state-/, '');
     widget.classList.remove(...STATES);
     widget.classList.add(stateName);
     if (badgeText) zoneBadge.textContent = badgeText;
   }
 
-  function applyReading(bpm, deviceName, serverMin, serverMax) {
+  function updateDeviceLabel(deviceName) {
     if (!customLbl && deviceName) {
       deviceLabel.textContent = deviceName;
       deviceLabel.classList.add('has-text');
     }
+  }
 
-    if (typeof bpm !== 'number' || bpm <= 0) {
+  function updateStats(serverMin, serverMax, bpm) {
+    if (serverMin > 0) {
+      minBpm = serverMin;
+    } else if (bpm > 0) {
+      minBpm = minBpm === 0 ? bpm : Math.min(minBpm, bpm);
+    }
+
+    if (serverMax > 0) {
+      maxBpm = Math.max(serverMax, bpm > 0 ? bpm : 0);
+    } else if (bpm > 0) {
+      maxBpm = Math.max(maxBpm, bpm);
+    }
+
+    if (minBpm > 0) minValEl.textContent = String(minBpm);
+    if (maxBpm > 0) maxValEl.textContent = String(maxBpm);
+  }
+
+  function triggerBpmPulse() {
+    // Compositor-only transform pulse without triggering forced synchronous layout reflow.
+    clearTimeout(bumpTimer);
+    bpmValue.classList.add('bump');
+    bumpTimer = setTimeout(() => {
+      bpmValue.classList.remove('bump');
+    }, 160);
+  }
+
+  function applyStatePayload(data) {
+    if (!data || typeof data !== 'object') return;
+
+    const msgId = String(data.id || data.device || '').toUpperCase();
+    if (DEVICE_ID && msgId && msgId !== DEVICE_ID) return;
+
+    const seq = typeof data.seq === 'number' ? data.seq : 0;
+    if (msgId && seq > 0) {
+      const prevSeq = lastSeqByDevice[msgId] || 0;
+      if (seq > 1 && seq < prevSeq) return;
+      lastSeqByDevice[msgId] = seq;
+    }
+
+    const label = data.name || data.device || '';
+    updateDeviceLabel(label);
+
+    const serverMin = typeof data.min === 'number' ? data.min : 0;
+    const serverMax = typeof data.max === 'number' ? data.max : 0;
+    const bpm = typeof data.bpm === 'number' ? data.bpm : 0;
+    const state = typeof data.state === 'string' ? data.state.toLowerCase() : '';
+
+    if (state === 'reconnecting') {
       currentBpm = 0;
+      lastLiveAtMs = 0;
       bpmValue.textContent = '--';
       widget.classList.remove(...ZONES);
+      updateStats(serverMin, serverMax, 0);
+      setWidgetState('state-reconnecting', 'RECONNECTING');
+      return;
+    }
+
+    if (state === 'disconnected' || data.connected === false) {
+      currentBpm = 0;
+      lastLiveAtMs = 0;
+      bpmValue.textContent = '--';
+      widget.classList.remove(...ZONES);
+      updateStats(serverMin, serverMax, 0);
       setWidgetState(wsOpen ? 'state-waiting' : 'state-offline', wsOpen ? 'WAITING' : 'OFFLINE');
+      return;
+    }
+
+    if (state === 'waiting' || bpm <= 0) {
+      currentBpm = 0;
+      lastLiveAtMs = 0;
+      bpmValue.textContent = '--';
+      widget.classList.remove(...ZONES);
+      updateStats(serverMin, serverMax, 0);
+      setWidgetState(wsOpen ? 'state-waiting' : 'state-offline', wsOpen ? 'WAITING' : 'OFFLINE');
+      return;
+    }
+
+    if (state === 'stale' || data.isStale === true) {
+      currentBpm = bpm;
+      bpmValue.textContent = String(bpm);
+      widget.classList.remove(...ZONES);
+      updateStats(serverMin, serverMax, bpm);
+      setWidgetState('state-stale', 'STALE');
       return;
     }
 
     const changed = bpm !== currentBpm;
     currentBpm = bpm;
+    lastLiveAtMs = Date.now();
     bpmValue.textContent = String(bpm);
-
-    minBpm = serverMin > 0 ? serverMin : (minBpm === 0 ? bpm : Math.min(minBpm, bpm));
-    maxBpm = serverMax > 0 ? Math.max(serverMax, bpm) : Math.max(maxBpm, bpm);
-    minValEl.textContent = String(minBpm);
-    maxValEl.textContent = String(maxBpm);
+    updateStats(serverMin, serverMax, bpm);
 
     if (changed) {
-      bpmValue.classList.remove('bump');
-      void bpmValue.offsetWidth;
-      bpmValue.classList.add('bump');
-      clearTimeout(bumpTimer);
-      bumpTimer = setTimeout(() => bpmValue.classList.remove('bump'), 180);
+      triggerBpmPulse();
     }
 
     const beatSec = Math.min(1.35, Math.max(0.28, 60 / bpm));
     widget.style.setProperty('--beat-duration', beatSec.toFixed(3) + 's');
 
     widget.classList.remove(...ZONES);
-    let zoneLabel = 'REST';
+    let zoneLabel = 'REST ZONE';
     if (bpm < 100) {
       widget.classList.add('zone-rest');
       zoneLabel = 'REST ZONE';
@@ -500,15 +598,21 @@
     setWidgetState('state-live', zoneLabel);
   }
 
+  // Periodically mark live telemetry stale if no fresh reading arrives within STALE_THRESHOLD_MS.
+  setInterval(() => {
+    if (currentState === 'live' && lastLiveAtMs > 0 && (Date.now() - lastLiveAtMs) > STALE_THRESHOLD_MS) {
+      widget.classList.remove(...ZONES);
+      setWidgetState('state-stale', 'STALE');
+    }
+  }, 1000);
+
   async function hydrateInitialStatus() {
     try {
       const resp = await fetch(STATUS_URL, { cache: 'no-store' });
       if (!resp.ok) return;
       const data = await resp.json();
-      if (data && data.connected && data.bpm > 0) {
-        applyReading(data.bpm, data.name || data.device, data.min || 0, data.max || 0);
-      } else if (wsOpen && currentBpm === 0) {
-        setWidgetState('state-waiting', 'WAITING');
+      if (data) {
+        applyStatePayload(data);
       }
     } catch (_) { /* ignore when opened standalone */ }
   }
@@ -524,27 +628,23 @@
 
     ws.addEventListener('open', () => {
       wsOpen = true;
-      if (currentBpm === 0) setWidgetState('state-waiting', 'WAITING');
+      if (currentBpm === 0 && currentState === 'offline') {
+        setWidgetState('state-waiting', 'WAITING');
+      }
       hydrateInitialStatus();
     });
 
     ws.addEventListener('message', (evt) => {
       try {
         const data = JSON.parse(evt.data);
-        const msgId = String(data.id || '').toUpperCase();
-        if (DEVICE_ID && msgId && msgId !== DEVICE_ID) return;
-
-        if (data.connected === false || data.bpm === 0) {
-          applyReading(0, data.device || '');
-        } else if (typeof data.bpm === 'number' && data.bpm > 0) {
-          applyReading(data.bpm, data.device || '', 0, 0);
-        }
+        applyStatePayload(data);
       } catch (_) { /* ignore malformed frame */ }
     });
 
     ws.addEventListener('close', () => {
       wsOpen = false;
       currentBpm = 0;
+      lastLiveAtMs = 0;
       bpmValue.textContent = '--';
       widget.classList.remove(...ZONES);
       setWidgetState('state-offline', 'OFFLINE');
@@ -556,13 +656,15 @@
     });
   }
 
-  if (showEcg && ecgCanvas) {
+  // Illustrative Heartbeat Waveform renderer (pauses cleanly when tab/source is hidden).
+  if (showWaveform && ecgCanvas) {
     const ctx = ecgCanvas.getContext('2d');
     const samples = new Float32Array(90);
     let phase = 0;
     let lastTs = performance.now();
+    let rafId = 0;
 
-    function pqrstSample(p) {
+    function heartbeatPulseSample(p) {
       if (p > 0.10 && p < 0.20) return 0.18 * Math.sin(((p - 0.10) / 0.10) * Math.PI);
       if (p >= 0.24 && p < 0.28) return -0.18 * Math.sin(((p - 0.24) / 0.04) * Math.PI);
       if (p >= 0.28 && p < 0.34) return 0.96 * Math.sin(((p - 0.28) / 0.06) * Math.PI);
@@ -572,14 +674,19 @@
     }
 
     function accentColor() {
-      if (currentBpm <= 0) return '#94a3b8';
+      if (currentState !== 'live' || currentBpm <= 0) {
+        return (currentState === 'reconnecting' || currentState === 'stale') ? '#f59e0b' : '#94a3b8';
+      }
       if (currentBpm < 100) return '#38bdf8';
       if (currentBpm < 130) return '#34d399';
       if (currentBpm < 160) return '#fbbf24';
       return '#ff4766';
     }
 
-    function renderEcg(now) {
+    function renderWaveform(now) {
+      rafId = 0;
+      if (document.hidden) return;
+
       const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
       lastTs = now;
 
@@ -595,9 +702,9 @@
       ctx.clearRect(0, 0, w, h);
 
       samples.copyWithin(0, 1);
-      if (currentBpm > 0) {
+      if (currentState === 'live' && currentBpm > 0) {
         phase = (phase + dt * (currentBpm / 60)) % 1;
-        samples[samples.length - 1] = pqrstSample(phase);
+        samples[samples.length - 1] = heartbeatPulseSample(phase);
       } else {
         samples[samples.length - 1] = 0;
       }
@@ -627,14 +734,32 @@
       const headX = w - 5;
       const headY = midY - samples[samples.length - 1] * amp;
       ctx.beginPath();
-      ctx.arc(headX, headY, currentBpm > 0 ? 2.6 : 1.8, 0, Math.PI * 2);
+      ctx.arc(headX, headY, (currentState === 'live' && currentBpm > 0) ? 2.6 : 1.8, 0, Math.PI * 2);
       ctx.fillStyle = color;
       ctx.fill();
 
-      requestAnimationFrame(renderEcg);
+      rafId = requestAnimationFrame(renderWaveform);
     }
 
-    requestAnimationFrame(renderEcg);
+    function scheduleWaveform() {
+      if (!document.hidden && rafId === 0) {
+        lastTs = performance.now();
+        rafId = requestAnimationFrame(renderWaveform);
+      }
+    }
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.hidden) {
+        if (rafId !== 0) {
+          cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      } else {
+        scheduleWaveform();
+      }
+    });
+
+    scheduleWaveform();
   }
 
   hydrateInitialStatus();
