@@ -1,77 +1,100 @@
+using System.Collections.Concurrent;
 using System.Net;
 using System.Net.WebSockets;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading.Channels;
 
 namespace HuaweiHROverlay.Core;
 
 /// <summary>
-/// Lightweight WebSocket broadcast server.
+/// High-throughput, isolated local WebSocket broadcast server.
+/// Each connected client owns a bounded outbound queue (DropOldest) and dedicated sender worker
+/// so a slow or stalled client never blocks BroadcastAsync or delays healthy OBS overlays.
+///
 /// Clients connect to ws://localhost:8765/?device=&lt;DEVICE_ID&gt; to receive only that
-/// device's BPM updates; clients without a device parameter receive every update.
+/// device's updates; clients without a device parameter receive all devices.
 /// </summary>
 public class WebSocketServer : IAsyncDisposable
 {
+    public const int Port = 8765;
+    public const int DefaultClientQueueCapacity = 8;
+    private static readonly TimeSpan DefaultSendTimeout = TimeSpan.FromSeconds(5);
+
     private readonly HttpListener _listener = new();
-    private readonly List<(WebSocket ws, string? deviceId)> _clients = [];
-    private readonly SemaphoreSlim _lock = new(1, 1);
+    private readonly ConcurrentDictionary<long, ClientSession> _clients = new();
+    private readonly int _clientQueueCapacity;
+    private readonly TimeSpan _sendTimeout;
     private CancellationTokenSource? _cts;
     private Task? _acceptLoop;
+    private long _nextClientId;
+    private int _disposed;
 
-    public const int Port = 8765;
-    public string Uri => $"ws://localhost:{Port}/";
-    public int ClientCount { get; private set; }
+    public int ListeningPort { get; }
+    public string Uri => $"ws://localhost:{ListeningPort}/";
+    public int ClientCount => _clients.Count;
 
     public event EventHandler<int>? ClientCountChanged;
 
+    public WebSocketServer(
+        int port = Port,
+        int clientQueueCapacity = DefaultClientQueueCapacity,
+        TimeSpan? sendTimeout = null)
+    {
+        if (port is <= 0 or > 65535)
+            throw new ArgumentOutOfRangeException(nameof(port));
+        if (clientQueueCapacity < 1)
+            throw new ArgumentOutOfRangeException(nameof(clientQueueCapacity));
+
+        ListeningPort = port;
+        _clientQueueCapacity = clientQueueCapacity;
+        _sendTimeout = sendTimeout ?? DefaultSendTimeout;
+    }
+
     public void Start()
     {
+        if (Volatile.Read(ref _disposed) != 0)
+            throw new ObjectDisposedException(nameof(WebSocketServer));
+
         _cts = new CancellationTokenSource();
-        _listener.Prefixes.Add($"http://localhost:{Port}/");
+        _listener.Prefixes.Add($"http://localhost:{ListeningPort}/");
+        _listener.Prefixes.Add($"http://127.0.0.1:{ListeningPort}/");
         _listener.Start();
         _acceptLoop = AcceptLoopAsync(_cts.Token);
     }
 
     /// <summary>
-    /// Broadcast a JSON message to all clients subscribed to deviceId
-    /// (null-subscribed clients receive everything).
+    /// Enqueues a JSON payload to all matching clients without awaiting network I/O.
+    /// Bounded per-client channels drop stale frames if a client falls behind.
     /// </summary>
-    public async Task BroadcastAsync(string deviceId, string json)
+    public Task BroadcastAsync(string deviceId, string json)
     {
-        var bytes = Encoding.UTF8.GetBytes(json);
-        var segment = new ArraySegment<byte>(bytes);
+        if (Volatile.Read(ref _disposed) != 0 || _clients.IsEmpty)
+            return Task.CompletedTask;
 
-        await _lock.WaitAsync();
-        try
+        ReadOnlyMemory<byte> payload = Encoding.UTF8.GetBytes(json);
+
+        foreach (var kv in _clients)
         {
-            var dead = new List<WebSocket>();
-            foreach (var (ws, sub) in _clients)
+            var session = kv.Value;
+            if (!session.MatchesDevice(deviceId))
+                continue;
+
+            if (session.Socket.State != WebSocketState.Open || !session.TryEnqueue(payload))
             {
-                if (ws.State != WebSocketState.Open) { dead.Add(ws); continue; }
-                if (sub != null && !string.Equals(sub, deviceId, StringComparison.OrdinalIgnoreCase)) continue;
-                try { await ws.SendAsync(segment, WebSocketMessageType.Text, true, CancellationToken.None); }
-                catch { dead.Add(ws); }
+                session.Cancel();
             }
-            foreach (var d in dead) _clients.RemoveAll(c => c.ws == d);
-            ClientCount = _clients.Count;
         }
-        finally
-        {
-            _lock.Release();
-        }
-        ClientCountChanged?.Invoke(this, ClientCount);
-    }
 
-    // ──────────────────────────────────────────────
-    // Private
-    // ──────────────────────────────────────────────
+        return Task.CompletedTask;
+    }
 
     private async Task AcceptLoopAsync(CancellationToken ct)
     {
         while (!ct.IsCancellationRequested)
         {
             HttpListenerContext ctx;
-            try { ctx = await _listener.GetContextAsync(); }
+            try { ctx = await _listener.GetContextAsync().ConfigureAwait(false); }
             catch { break; }
 
             if (ctx.Request.IsWebSocketRequest)
@@ -86,74 +109,212 @@ public class WebSocketServer : IAsyncDisposable
         }
     }
 
-    private async Task HandleClientAsync(HttpListenerContext ctx, CancellationToken ct)
+    private async Task HandleClientAsync(HttpListenerContext ctx, CancellationToken serverCt)
     {
         WebSocketContext wsCtx;
-        try { wsCtx = await ctx.AcceptWebSocketAsync(null); }
+        try { wsCtx = await ctx.AcceptWebSocketAsync(null).ConfigureAwait(false); }
         catch { return; }
 
-        var ws = wsCtx.WebSocket;
+        string? deviceId = ParseDeviceFilter(ctx.Request.Url?.Query);
+        long clientId = Interlocked.Increment(ref _nextClientId);
+        var session = new ClientSession(
+            clientId,
+            wsCtx.WebSocket,
+            deviceId,
+            _clientQueueCapacity,
+            _sendTimeout,
+            serverCt);
 
-        // ?device=<ID> subscribes the client to a single device
-        string? deviceId = null;
-        var query = ctx.Request.Url?.Query;
-        if (!string.IsNullOrEmpty(query))
-        {
-            var m = Regex.Match(query, @"(?:^|[?&])device=([^&]+)", RegexOptions.IgnoreCase);
-            if (m.Success) deviceId = System.Uri.UnescapeDataString(m.Groups[1].Value).ToUpperInvariant();
-        }
+        _clients[clientId] = session;
+        RaiseClientCountChanged();
+
+        session.StartSender();
 
         try
         {
-            await _lock.WaitAsync(ct);
-            _clients.Add((ws, deviceId));
-            ClientCount = _clients.Count;
-            _lock.Release();
-            ClientCountChanged?.Invoke(this, ClientCount);
-
-            // Keep alive — read and discard any incoming frames
             var buf = new byte[256];
-            while (ws.State == WebSocketState.Open && !ct.IsCancellationRequested)
+            while (session.Socket.State == WebSocketState.Open && !session.Token.IsCancellationRequested)
             {
-                var result = await ws.ReceiveAsync(new ArraySegment<byte>(buf), ct);
+                var result = await session.Socket.ReceiveAsync(buf.AsMemory(), session.Token).ConfigureAwait(false);
                 if (result.MessageType == WebSocketMessageType.Close)
                 {
-                    await ws.CloseAsync(WebSocketCloseStatus.NormalClosure, string.Empty, ct);
+                    if (session.Socket.State is WebSocketState.Open or WebSocketState.CloseReceived)
+                    {
+                        using var closeCts = new CancellationTokenSource(TimeSpan.FromSeconds(1));
+                        try
+                        {
+                            await session.Socket.CloseOutputAsync(
+                                WebSocketCloseStatus.NormalClosure,
+                                string.Empty,
+                                closeCts.Token).ConfigureAwait(false);
+                        }
+                        catch { }
+                    }
                     break;
                 }
             }
         }
-        catch { /* client disconnected or app shutting down */ }
+        catch { /* client disconnected, timed out, or server shutting down */ }
         finally
         {
-            try
-            {
-                await _lock.WaitAsync(CancellationToken.None);
-                _clients.RemoveAll(c => c.ws == ws);
-                ClientCount = _clients.Count;
-                _lock.Release();
-                ClientCountChanged?.Invoke(this, ClientCount);
-            }
-            catch { /* lock unavailable during shutdown */ }
-            ws.Dispose();
+            RemoveClient(clientId);
+            await session.DisposeAsync().ConfigureAwait(false);
         }
+    }
+
+    private void RemoveClient(long clientId)
+    {
+        if (_clients.TryRemove(clientId, out _))
+            RaiseClientCountChanged();
+    }
+
+    private void RaiseClientCountChanged()
+    {
+        if (Volatile.Read(ref _disposed) == 0)
+            ClientCountChanged?.Invoke(this, _clients.Count);
+    }
+
+    private static string? ParseDeviceFilter(string? query)
+    {
+        if (string.IsNullOrEmpty(query)) return null;
+        var m = Regex.Match(query, @"(?:^|[?&])device=([^&]+)", RegexOptions.IgnoreCase);
+        if (!m.Success) return null;
+        string decoded = System.Uri.UnescapeDataString(m.Groups[1].Value).Trim();
+        return string.IsNullOrEmpty(decoded) ? null : decoded.ToUpperInvariant();
     }
 
     public async ValueTask DisposeAsync()
     {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
         _cts?.Cancel();
         // Stop first: a pending GetContextAsync only unblocks when the listener stops.
-        try { _listener.Stop(); } catch { /* never started or already stopped */ }
+        try { _listener.Stop(); } catch { }
+
         if (_acceptLoop != null)
         {
-            try { await _acceptLoop; } catch { }
+            try { await _acceptLoop.WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false); } catch { }
         }
-        await _lock.WaitAsync();
-        foreach (var (ws, _) in _clients)
-        {
-            try { ws.Dispose(); } catch { }
-        }
+
+        var snapshot = _clients.ToArray();
         _clients.Clear();
-        _lock.Release();
+
+        var cleanupTasks = snapshot.Select(kv => kv.Value.DisposeAsync().AsTask()).ToArray();
+        if (cleanupTasks.Length > 0)
+        {
+            try { await Task.WhenAll(cleanupTasks).WaitAsync(TimeSpan.FromSeconds(3)).ConfigureAwait(false); } catch { }
+        }
+
+        _cts?.Dispose();
+    }
+
+    private sealed class ClientSession : IAsyncDisposable
+    {
+        private readonly Channel<ReadOnlyMemory<byte>> _channel;
+        private readonly CancellationTokenSource _cts;
+        private readonly TimeSpan _sendTimeout;
+        private Task? _senderTask;
+        private int _disposed;
+
+        public long Id { get; }
+        public WebSocket Socket { get; }
+        public string? SubscribedDeviceId { get; }
+        public CancellationToken Token => _cts.Token;
+
+        public ClientSession(
+            long id,
+            WebSocket socket,
+            string? subscribedDeviceId,
+            int queueCapacity,
+            TimeSpan sendTimeout,
+            CancellationToken serverCt)
+        {
+            Id = id;
+            Socket = socket;
+            SubscribedDeviceId = subscribedDeviceId;
+            _sendTimeout = sendTimeout;
+            _cts = CancellationTokenSource.CreateLinkedTokenSource(serverCt);
+            _channel = Channel.CreateBounded<ReadOnlyMemory<byte>>(new BoundedChannelOptions(queueCapacity)
+            {
+                FullMode = BoundedChannelFullMode.DropOldest,
+                SingleReader = true,
+                SingleWriter = false
+            });
+        }
+
+        public bool MatchesDevice(string deviceId) =>
+            SubscribedDeviceId == null
+            || string.Equals(SubscribedDeviceId, deviceId, StringComparison.OrdinalIgnoreCase);
+
+        public bool TryEnqueue(ReadOnlyMemory<byte> payload)
+        {
+            if (Volatile.Read(ref _disposed) != 0) return false;
+            return _channel.Writer.TryWrite(payload);
+        }
+
+        public void StartSender()
+        {
+            _senderTask = Task.Run(SenderLoopAsync);
+        }
+
+        public void Cancel()
+        {
+            try { _cts.Cancel(); } catch (ObjectDisposedException) { }
+        }
+
+        private async Task SenderLoopAsync()
+        {
+            try
+            {
+                await foreach (var payload in _channel.Reader.ReadAllAsync(_cts.Token).ConfigureAwait(false))
+                {
+                    if (Socket.State != WebSocketState.Open)
+                        break;
+
+                    using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(_cts.Token);
+                    sendCts.CancelAfter(_sendTimeout);
+
+                    await Socket.SendAsync(payload, WebSocketMessageType.Text, endOfMessage: true, sendCts.Token)
+                        .ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+                // Faulted, timed-out, or cancelled send terminates this client session only.
+                Cancel();
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+
+            _channel.Writer.TryComplete();
+            Cancel();
+
+            if (_senderTask != null)
+            {
+                try { await _senderTask.WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); } catch { }
+            }
+
+            try
+            {
+                if (Socket.State == WebSocketState.Open)
+                {
+                    using var closeCts = new CancellationTokenSource(TimeSpan.FromMilliseconds(500));
+                    await Socket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Server shutting down", closeCts.Token)
+                        .ConfigureAwait(false);
+                }
+            }
+            catch
+            {
+                try { Socket.Abort(); } catch { }
+            }
+
+            try { Socket.Dispose(); } catch { }
+            _cts.Dispose();
+        }
     }
 }
