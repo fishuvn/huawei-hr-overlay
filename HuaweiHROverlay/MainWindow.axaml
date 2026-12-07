@@ -24,7 +24,7 @@
                         <StackPanel Orientation="Horizontal" Spacing="8">
                             <TextBlock Text="Huawei HR Overlay" FontSize="15" FontWeight="Bold" VerticalAlignment="Center"/>
                             <Border CornerRadius="5" Background="#1D2234" BorderBrush="{StaticResource BorderSubtleBrush}" BorderThickness="1" Padding="6,1" VerticalAlignment="Center">
-                                <TextBlock x:Name="VersionBadgeText" Text="v2.0.0" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}"/>
+                                <TextBlock x:Name="VersionBadgeText" Text="v2.1.0" FontSize="11" FontWeight="SemiBold" Foreground="{StaticResource TextSecondaryBrush}"/>
                             </Border>
                         </StackPanel>
                         <TextBlock x:Name="PlatformSubtitleText" Text="BLE Heart Rate Broadcast Studio for OBS" FontSize="11.5" Foreground="{StaticResource TextMutedBrush}"/>
@@ -50,7 +50,7 @@
                                 <Border Background="#33FF3B5C" CornerRadius="5" Padding="7,2">
                                     <TextBlock Text="New Release" FontSize="11" FontWeight="Bold" Foreground="{StaticResource AccentRedBrightBrush}"/>
                                 </Border>
-                                <TextBlock x:Name="UpdateTitleText" Text="v2.0.0" FontSize="14" FontWeight="Bold" VerticalAlignment="Center"/>
+                                <TextBlock x:Name="UpdateTitleText" Text="v2.1.0" FontSize="14" FontWeight="Bold" VerticalAlignment="Center"/>
                                 <TextBlock x:Name="UpdateMetaText" Text="" FontSize="11.5" Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center"/>
                             </StackPanel>
                             <Button x:Name="DismissUpdateButton" Grid.Column="1" Classes="subtle" Content="Dismiss" Padding="8,3" Click="DismissUpdate_Click"/>

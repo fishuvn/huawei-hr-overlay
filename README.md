@@ -1,10 +1,24 @@
 # Huawei HR Overlay for OBS
 
-Real-time Bluetooth LE heart rate overlay for **OBS Studio** across **Windows 10/11**, **Linux (Debian/Ubuntu, Arch Linux, Fedora)**, and **macOS (Apple Silicon & Intel)** — reading standard GATT Heart Rate data directly from your **Huawei Watch, Huawei Band, or BLE HR monitor** with no Huawei SDK, no cloud, and no phone required.
+Reliable, local-only Bluetooth LE heart-rate overlay for **OBS Studio** across **Windows 10/11**, **Linux (Debian/Ubuntu, Arch Linux, Fedora)**, and **macOS (Apple Silicon & Intel)** — streaming standard GATT Heart Rate data (`0x180D` / `0x2A37`) directly from your **Huawei Watch, Huawei Band, or BLE HR monitor** with no Huawei SDK, no cloud accounts, and no phone bridge.
+
+Built on **.NET 10 LTS** and **Avalonia UI 11**, it supports multi-watch sessions with automatic exponential-backoff reconnection, isolated per-client WebSocket broadcasting, loopback origin protection, explicit stale/reconnecting indicators, and SHA-256 verified GitHub updates.
 
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue)
 ![.NET](https://img.shields.io/badge/.NET%2010%20LTS-Avalonia%20UI-purple)
 ![OBS](https://img.shields.io/badge/OBS-Browser%20Source-orange)
+
+---
+
+## What's New in v2.1.0
+
+- **Smarter Bluetooth recovery & session safety:** Exponential-backoff auto-reconnection (3.5s → 30s with jitter), per-device concurrent session coordination, and hardened Windows WinRT, Linux BlueZ, and macOS CoreBluetooth backends.
+- **Accurate telemetry freshness:** Explicit `live`, `waiting`, `reconnecting`, `stale`, and `disconnected` states with monotonic sequence numbers (`seq`) so pre-drop BPM values never masquerade as live after reconnection.
+- **Isolated WebSocket broadcasting:** Bounded per-client send queues keep live BPM updates responsive even if one OBS browser source stalls.
+- **Hardened local servers:** Strict loopback binding, browser `Origin` validation, removed wildcard CORS, and validated device IDs.
+- **Smoother desktop & OBS overlay:** Batched incremental scanner updates, clean async shutdown, visibility-aware waveform pausing, and **.NET 10 LTS** migration backed by 75 automated tests.
+
+See [CHANGELOG.md](CHANGELOG.md) for the full release history, compatibility details, and upgrade notes.
 
 ---
 
@@ -182,17 +196,4 @@ packaging/
 
 ## Changelog
 
-**Unreleased (Reliability & .NET 10 LTS Initiative)**
-- **Migrated to .NET 10 LTS** across Windows (`net10.0-windows10.0.19041.0`), Linux, macOS, and test suite
-- **Thread-Safe BLE Coordinator & Exponential Backoff** — per-device synchronized session slots, duplicate-connect coalescing, jittered 3.5s→30s reconnect backoff, and hardened WinRT / BlueZ / CoreBluetooth backends
-- **Telemetry Freshness & `System.Text.Json`** — monotonic per-device sequence numbers (`seq`), explicit `live`/`waiting`/`reconnecting`/`stale`/`disconnected` states, and reconnection waiting-for-pulse fix (preserving Min/Avg/Max)
-- **Isolated WebSocket Broadcasting** — per-client bounded `Channel` (`DropOldest`) with dedicated sender workers so slow clients never stall healthy overlays
-- **Local Server Hardening** — removed wildcard CORS, enforced loopback `Origin` checks, strict device ID validation, and clean HTTP status codes
-- **Desktop UI & Shutdown Polish** — batched incremental discovery updates, extracted ViewModels/helpers, and deferred async shutdown lifecycle
-- **CI/CD Hardening & Test Suite** — added xUnit test gate, NuGet vulnerability scan, least-privilege workflow permissions, and artifact validation
-
-**v2.0.0**
-- **Cross-Platform Desktop & Native BLE** — support for Linux (`.deb`, `.rpm`, `PKGBUILD`, `.tar.gz`), macOS (`arm64` & `x64` `.dmg`), and Windows 10/11 (`x64` Full & Lite EXEs) powered by Avalonia UI 11
-- **Headless CLI Mode** — added `--headless` (`--scan`, `--device <ID>`, `--simulate`)
-- **Automated Multi-OS CI & Auto-Release** — multi-OS package builds with `SHA256SUMS.txt`
-- **Multi-OS GitHub Updater & Broadcast Polish** — OS-aware release asset matching and WCAG AA overlay typography
+See [CHANGELOG.md](CHANGELOG.md) for complete release notes, upgrade instructions, and version history.

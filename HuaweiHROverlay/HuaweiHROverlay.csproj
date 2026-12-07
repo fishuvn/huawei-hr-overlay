@@ -21,7 +21,7 @@
     <ApplicationIcon>Assets\heart.ico</ApplicationIcon>
 
     <!-- Product metadata -->
-    <Version>2.0.0</Version>
+    <Version>2.1.0</Version>
     <Company>HuaweiHROverlay</Company>
     <Product>Huawei HR Overlay for OBS</Product>
     <Copyright>2025-2026</Copyright>

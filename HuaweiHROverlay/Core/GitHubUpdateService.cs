@@ -130,7 +130,7 @@ public sealed class GitHubUpdateService : IDisposable
         }
 
         var v = asm.GetName().Version;
-        return v != null ? $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}" : "2.0.0";
+        return v != null ? $"{v.Major}.{v.Minor}.{Math.Max(0, v.Build)}" : "2.1.0";
     }
 
     public static AppBuildVariant DetectCurrentBuildVariant()

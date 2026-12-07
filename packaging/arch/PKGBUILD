@@ -1,6 +1,6 @@
 # Maintainer: fishuvn <hn42963@st.huce.edu.vn>
 pkgname=huawei-hr-overlay-bin
-pkgver=2.0.0
+pkgver=2.1.0
 pkgrel=1
 pkgdesc="Real-time Bluetooth LE Heart Rate Overlay for OBS Studio (Huawei Watch/Band & GATT 0x180D)"
 arch=('x86_64')

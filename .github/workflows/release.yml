@@ -53,7 +53,7 @@ jobs:
           set -euo pipefail
 
           CSPROJ_VER=$(sed -n 's:.*<Version>\(.*\)</Version>.*:\1:p' HuaweiHROverlay/HuaweiHROverlay.csproj | head -n 1 | tr -d '[:space:]')
-          if [[ -z "$CSPROJ_VER" ]]; then CSPROJ_VER="2.0.0"; fi
+          if [[ -z "$CSPROJ_VER" ]]; then CSPROJ_VER="2.1.0"; fi
 
           SHOULD_RELEASE="false"
           VER="$CSPROJ_VER"
@@ -84,9 +84,10 @@ jobs:
           echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
           echo "Resolved version: ${VER} (tag: ${TAG}, should_release: ${SHOULD_RELEASE})"
 
-  # ── 2. Automated Tests, Overlay Syntax Check & Vulnerability Audit ───────
+  # ── 2. Automated Tests, Overlay Syntax Check, Audit & Changelog Check ────
   test:
-    name: Automated Tests & Package Audit
+    name: Automated Tests, Audit & Changelog Check
+    needs: resolve-version
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -126,6 +127,13 @@ jobs:
             new Function(m[1]);
             console.log("overlay.html inline script syntax OK");
           '
+
+      - name: Validate CHANGELOG.md section for target version
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x scripts/build-release-notes.sh
+          ./scripts/build-release-notes.sh --validate "${{ needs.resolve-version.outputs.version }}"
 
   # ── 3. Build Windows (Full & Lite Single-File EXEs) ──────────────────────
   build-windows:
@@ -302,7 +310,7 @@ jobs:
           path: ./dist-macos/*
           if-no-files-found: error
 
-  # ── 6. Automatic GitHub Release ──────────────────────────────────────────
+  # ── 6. Automatic GitHub Release (Curated from CHANGELOG.md) ──────────────
   publish-release:
     name: Auto Publish GitHub Release
     needs:
@@ -316,6 +324,9 @@ jobs:
     permissions:
       contents: write
     steps:
+      - name: Checkout repository (for CHANGELOG.md and release-notes script)
+        uses: actions/checkout@v4
+
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
         with:
@@ -342,27 +353,28 @@ jobs:
           sha256sum HuaweiHROverlay-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
+      - name: Validate CHANGELOG.md and build curated release notes
+        id: notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          VER="${{ needs.resolve-version.outputs.version }}"
+          chmod +x scripts/build-release-notes.sh
+          ./scripts/build-release-notes.sh --validate "$VER"
+          TITLE=$(./scripts/build-release-notes.sh --title "$VER")
+          ./scripts/build-release-notes.sh --body "$VER" --checksums ./release-assets/SHA256SUMS.txt > ./release-notes.md
+          test -s ./release-notes.md
+          echo "title=${TITLE}" >> "$GITHUB_OUTPUT"
+          echo "Generated curated release notes for: ${TITLE}"
+
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.resolve-version.outputs.tag }}
           target_commitish: ${{ github.sha }}
-          name: "Huawei HR Overlay ${{ needs.resolve-version.outputs.tag }}"
-          generate_release_notes: true
-          body: |
-            ## Downloads for ${{ needs.resolve-version.outputs.tag }}
-
-            | Platform | Package | Notes |
-            |----------|---------|-------|
-            | **Windows 10/11 (Recommended)** | `HuaweiHROverlay-${{ needs.resolve-version.outputs.tag }}-win-x64.exe` | Self-contained single EXE — just download and run |
-            | **Windows 10/11 (Lite)** | `HuaweiHROverlay-${{ needs.resolve-version.outputs.tag }}-win-x64-lite.exe` | Smaller EXE for machines with .NET 10 Runtime |
-            | **Debian / Ubuntu / Mint** | `HuaweiHROverlay-${{ needs.resolve-version.outputs.tag }}-linux-x64.deb` | `sudo apt install ./HuaweiHROverlay-${{ needs.resolve-version.outputs.tag }}-linux-x64.deb` |
-            | **Fedora / RHEL / Nobara** | `HuaweiHROverlay-${{ needs.resolve-version.outputs.tag }}-linux-x64.rpm` | `sudo dnf install ./HuaweiHROverlay-${{ needs.resolve-version.outputs.tag }}-linux-x64.rpm` |
-            | **Arch Linux / Portable Linux** | `HuaweiHROverlay-${{ needs.resolve-version.outputs.tag }}-linux-x64.tar.gz` & `PKGBUILD` | Extract & run `./install.sh`, or `makepkg -si` with `PKGBUILD` |
-            | **macOS (Apple Silicon M1–M4)** | `HuaweiHROverlay-${{ needs.resolve-version.outputs.tag }}-macos-arm64.dmg` | Drag `Huawei HR Overlay.app` to Applications |
-            | **macOS (Intel)** | `HuaweiHROverlay-${{ needs.resolve-version.outputs.tag }}-macos-x64.dmg` | Drag `Huawei HR Overlay.app` to Applications |
-
-            > **macOS Gatekeeper note:** Because builds are open-source and ad-hoc signed without a paid Apple Developer ID or notarization, run `xattr -cr "/Applications/Huawei HR Overlay.app"` once if macOS blocks first launch.
+          name: ${{ steps.notes.outputs.title }}
+          body_path: ./release-notes.md
+          generate_release_notes: false
           files: |
             ./release-assets/*
           draft: false
