@@ -1,9 +1,9 @@
 # Huawei HR Overlay for OBS
 
-Real-time Bluetooth LE heart rate overlay for **OBS Studio** across **Windows 10/11**, **Linux (Debian/Ubuntu, Arch Linux, Fedora)**, and **macOS (Apple Silicon & Intel)** — reading data directly from your **Huawei Watch, Huawei Band, or standard BLE HR monitor** with no Huawei SDK, no cloud, and no phone required.
+Real-time Bluetooth LE heart rate overlay for **OBS Studio** across **Windows 10/11**, **Linux (Debian/Ubuntu, Arch Linux, Fedora)**, and **macOS (Apple Silicon & Intel)** — reading standard GATT Heart Rate data directly from your **Huawei Watch, Huawei Band, or BLE HR monitor** with no Huawei SDK, no cloud, and no phone required.
 
 ![Platforms](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-blue)
-![.NET](https://img.shields.io/badge/.NET%208-Avalonia%20UI-purple)
+![.NET](https://img.shields.io/badge/.NET%2010%20LTS-Avalonia%20UI-purple)
 ![OBS](https://img.shields.io/badge/OBS-Browser%20Source-orange)
 
 ---
@@ -16,7 +16,7 @@ Grab the latest build for your OS from [**Releases**](https://github.com/fishuvn
 | File | For |
 |------|-----|
 | `HuaweiHROverlay-vX.Y.Z-win-x64.exe` | **Most users** — self-contained single file, just download and run |
-| `HuaweiHROverlay-vX.Y.Z-win-x64-lite.exe` | Machines with [.NET 8 Runtime](https://dotnet.microsoft.com/en-us/download/dotnet/8.0) preinstalled |
+| `HuaweiHROverlay-vX.Y.Z-win-x64-lite.exe` | Machines with [.NET 10 Runtime](https://dotnet.microsoft.com/en-us/download/dotnet/10.0) preinstalled |
 
 ### Linux (Debian / Ubuntu / Arch / Fedora)
 Ensure BlueZ is active (`sudo systemctl enable --now bluetooth`):
@@ -46,11 +46,11 @@ Ensure BlueZ is active (`sudo systemctl enable --now bluetooth`):
 ### macOS (Apple Silicon & Intel)
 1. Download `HuaweiHROverlay-vX.Y.Z-macos-arm64.dmg` (M1/M2/M3/M4) or `HuaweiHROverlay-vX.Y.Z-macos-x64.dmg` (Intel).
 2. Open the DMG and drag **Huawei HR Overlay.app** to **Applications**.
-3. If macOS Gatekeeper warns about an unsigned open-source app on first launch:
+3. **Code Signing / Gatekeeper Note:** Release builds are open-source and ad-hoc signed without a paid Apple Developer ID or Apple notarization. If macOS Gatekeeper blocks first launch, run once:
    ```bash
    xattr -cr "/Applications/Huawei HR Overlay.app"
    ```
-4. Grant **Bluetooth** access when macOS prompts on first scan.
+4. Grant **Bluetooth** access when macOS prompts on first scan (**System Settings → Privacy & Security → Bluetooth**).
 
 > **Built-in GitHub Updater:** The app checks `fishuvn/huawei-hr-overlay` releases automatically on launch (or via **Check Updates**), selects the matching package/binary for your OS & architecture, and verifies SHA-256 checksums.
 
@@ -84,43 +84,94 @@ huawei-hr-overlay --headless --simulate
 |-----------|--------|---------|-------------|
 | `/overlay/<ID>` or `device=<ID>` | BLE ID / UUID or `SIM` | *(any active)* | Lock overlay to one specific watch |
 | `theme` | `glass`, `minimal`, `neon`, `pill` | `glass` | Visual style preset |
-| `ecg` | `1`, `0` | `1` | Real-time P-QRS-T cardiac waveform trace |
+| `ecg` | `1`, `0` | `1` | **Illustrative Heartbeat Waveform** synced to BPM *(visual animation only, not a medical ECG; parameter name `?ecg=` preserved for compatibility)* |
 | `zone` | `1`, `0` | `1` | Adaptive HR zone status (`Rest`, `Fat Burn`, `Cardio`, `Peak`) |
 | `stats` | `1`, `0` | `0` | Show session `MIN` / `MAX` alongside BPM |
 | `name` | `1`, `0` | `0` | Display watch name above BPM |
 | `label` | Custom text | — | Custom player label (e.g. `?label=Player+1`) |
 | `align` | `left`, `center`, `right` | `center` | Horizontal alignment inside OBS Browser Source |
-| `autohide` | `1`, `0` | `0` | Smoothly hide overlay when watch is offline |
+| `autohide` | `1`, `0` | `0` | Smoothly hide overlay when watch is offline or waiting |
 
 ---
 
-## Supported Devices
+## Hardware Compatibility Matrix
 
-Any wearable or chest strap implementing standard **BLE GATT Heart Rate Service (`0x180D` / `0x2A37`)**:
-- Huawei Watch GT2 / GT3 / GT4 / GT5 / GT6 series & Watch Ultimate series
-- Huawei Watch Fit / Fit 2 / Fit 3 / Fit 4 / Fit 5 series
-- Huawei Band 6 / 7 / 8 / 9 / 10 / 11 series
-- Polar H10, Wahoo TICKR, Garmin HRM, Coospo, Magene, and all standard BLE HR straps
+We distinguish clearly between hardware tested directly and devices expected to work via the standard Bluetooth SIG GATT Heart Rate Profile (`0x180D` / `0x2A37`):
+
+| Category | Platforms / Devices | Status | Notes |
+|----------|---------------------|--------|-------|
+| **Standard BLE GATT Protocol** | 8-bit & 16-bit GATT `0x2A37` HR packet parsing | **Verified by automated tests** | Tested across valid, boundary, and malformed payloads |
+| **Windows 10/11 (WinRT BLE)** | Huawei Watch / Band with *HR Data Broadcast* | **Implemented & compiled (`win-x64`)** | Original primary platform; requires Windows BT 4.0+/5.0+ adapter |
+| **Linux (BlueZ over D-Bus)** | Debian 12/13, Ubuntu, Arch, Fedora | **Compiled & unit-tested; physical watch test pending** | Uses standard `org.bluez` System D-Bus; community verification open in Issue #1 |
+| **macOS (CoreBluetooth)** | Apple Silicon (`arm64`) & Intel (`x64`) | **Compiled (`osx-arm64`, `osx-x64`); physical watch test pending** | In-process Objective-C CoreBluetooth bridge; requires Bluetooth TCC permission |
+| **Expected Wearable Support** | Huawei Watch GT2–GT6, Watch Ultimate, Watch Fit 1–5, Band 6–11; Polar H10, Wahoo TICKR, Garmin HRM, Coospo, Magene | **Expected via GATT `0x180D`** | Any sensor broadcasting standard BLE GATT Heart Rate Service `0x180D` / `0x2A37` |
+| **Unsupported** | Watches without BLE GATT `0x180D` broadcast mode | **Not supported** | Proprietary/encrypted-only watch protocols are not used |
 
 ---
 
-## Architecture
+## Local Server & Security Model
+
+- **Loopback-only binding:** Both the HTTP overlay server (`127.0.0.1:8764` / `localhost:8764`) and WebSocket broadcast server (`127.0.0.1:8765` / `localhost:8765`) bind exclusively to loopback and reject non-loopback peers.
+- **Origin enforcement:** Browser WebSocket upgrades and HTTP CORS headers only permit the exact local overlay origin (`http://localhost:8764`, `http://127.0.0.1:8764`, `http://[::1]:8764`) — wildcard `Access-Control-Allow-Origin: *` is never emitted, preventing untrusted websites from reading local telemetry.
+- **Native/local non-browser clients:** WebSocket connections with no `Origin` header (such as local CLI scripts or custom native tools) are deliberately permitted on loopback.
+- **Input validation:** Device identifiers in `/overlay/<ID>`, `/status?device=<ID>`, and `ws://localhost:8765/?device=<ID>` are strictly validated (`[A-Za-z0-9_-]{1,64}`), returning `400 Bad Request` on invalid input.
+
+---
+
+## Troubleshooting
+
+- **Watch not appearing in Scan:**
+  - Verify **Settings → HR Data Broadcasts → ON** on your Huawei Watch/Band and keep the watch screen awake during discovery.
+  - Temporarily turn off **HR Only** to inspect all nearby BLE peripherals (some watches omit UUID `0x180D` from primary advertisement packets until connected).
+- **Linux BlueZ cannot scan or connect:**
+  - Check the Bluetooth daemon: `sudo systemctl status bluetooth` and `bluetoothctl power on`.
+  - Ensure your user has standard desktop D-Bus access (no `sudo` required on standard Debian/Arch/Fedora desktop sessions).
+- **macOS blocks launch or Bluetooth:**
+  - Run `xattr -cr "/Applications/Huawei HR Overlay.app"` once for ad-hoc signed builds.
+  - Enable access in **System Settings → Privacy & Security → Bluetooth**.
+- **OBS shows "Port conflict" or cannot connect:**
+  - Check whether another application is using TCP ports `8764` (HTTP) or `8765` (WebSocket).
+- **Overlay shows `STALE` or `RECONNECTING`:**
+  - `RECONNECTING` means Bluetooth signal dropped and the app is retrying with exponential backoff (3.5s up to 30s).
+  - `STALE` means no fresh BPM notification arrived for over 10 seconds; check watch battery and HR Broadcast mode.
+
+---
+
+## Architecture & Building from Source
+
+Requires **.NET 10 SDK (LTS)**:
+
+```bash
+dotnet restore HuaweiHROverlay.sln
+dotnet test HuaweiHROverlay.sln -c Release
+dotnet build HuaweiHROverlay/HuaweiHROverlay.csproj -c Release
+```
 
 ```text
 HuaweiHROverlay/
 ├── Core/
 │   ├── Platforms/
+│   │   ├── IBlePlatformBackend.cs       # Cross-platform BLE backend & GATT session contracts
 │   │   ├── WindowsBleBackend.cs         # Windows 10/11 WinRT BLE GATT
 │   │   ├── LinuxBlueZBackend.cs         # Linux BlueZ over System D-Bus (Debian/Arch/Fedora)
 │   │   └── MacCoreBluetoothBackend.cs   # macOS CoreBluetooth in-process Objective-C bridge
-│   ├── BleHeartRateService.cs           # Multi-device coordinator + auto-reconnect
-│   ├── GitHubUpdateService.cs           # Multi-OS GitHub Releases SHA-256 updater
-│   ├── HttpOverlayServer.cs             # Embedded overlay + status JSON (port 8764)
-│   ├── WebSocketServer.cs               # Real-time BPM WebSocket server (port 8765)
-│   └── HeartRateReading.cs              # BT SIG 0x2A37 packet parser & JSON payload
-├── Assets/overlay.html                  # Broadcast OBS overlay + 60fps ECG canvas
+│   ├── BleHeartRateService.cs           # Per-device synchronized BLE session coordinator
+│   ├── ReconnectBackoffPolicy.cs        # Exponential backoff with jitter (3.5s -> 30s max)
+│   ├── HeartRateReading.cs              # BT SIG 0x2A37 parser, freshness policy & System.Text.Json DTO
+│   ├── LocalServerSecurity.cs           # Loopback origin & device ID validation
+│   ├── HttpOverlayServer.cs             # Loopback overlay + /status JSON API (port 8764)
+│   ├── WebSocketServer.cs               # Isolated per-client bounded-queue WS server (port 8765)
+│   ├── DeviceDiscoveryStore.cs          # Incremental BLE discovery collection store
+│   ├── ObsOverlayUrlBuilder.cs          # OBS Browser Source URL builder
+│   ├── HeartRateSimulator.cs            # Synthetic BPM generator for testing
+│   └── GitHubUpdateService.cs           # Multi-OS GitHub Releases SHA-256 updater
+├── ViewModels/
+│   ├── ConnectedDeviceVm.cs             # Connected watch state, stats, freshness & reconnect logic
+│   └── DiscoveredDeviceVm.cs            # Diff-notifying discovered BLE device view model
+├── Assets/overlay.html                  # Broadcast OBS overlay + visibility-aware waveform canvas
 ├── MainWindow.axaml(.cs)                # Cross-platform Avalonia 11 Studio UI
 └── HeadlessRunner.cs                    # Optional `--headless` terminal mode
+HuaweiHROverlay.Tests/                   # Automated xUnit suite (BLE, WS, HTTP security, telemetry, UI)
 packaging/
 ├── linux/ (build-deb.sh, build-rpm.sh, build-tarball.sh, .desktop, icon)
 ├── arch/PKGBUILD
@@ -131,8 +182,17 @@ packaging/
 
 ## Changelog
 
+**Unreleased (Reliability & .NET 10 LTS Initiative)**
+- **Migrated to .NET 10 LTS** across Windows (`net10.0-windows10.0.19041.0`), Linux, macOS, and test suite
+- **Thread-Safe BLE Coordinator & Exponential Backoff** — per-device synchronized session slots, duplicate-connect coalescing, jittered 3.5s→30s reconnect backoff, and hardened WinRT / BlueZ / CoreBluetooth backends
+- **Telemetry Freshness & `System.Text.Json`** — monotonic per-device sequence numbers (`seq`), explicit `live`/`waiting`/`reconnecting`/`stale`/`disconnected` states, and reconnection waiting-for-pulse fix (preserving Min/Avg/Max)
+- **Isolated WebSocket Broadcasting** — per-client bounded `Channel` (`DropOldest`) with dedicated sender workers so slow clients never stall healthy overlays
+- **Local Server Hardening** — removed wildcard CORS, enforced loopback `Origin` checks, strict device ID validation, and clean HTTP status codes
+- **Desktop UI & Shutdown Polish** — batched incremental discovery updates, extracted ViewModels/helpers, and deferred async shutdown lifecycle
+- **CI/CD Hardening & Test Suite** — added xUnit test gate, NuGet vulnerability scan, least-privilege workflow permissions, and artifact validation
+
 **v2.0.0**
-- **Cross-Platform Desktop & Native BLE** — full support for **Linux** (`.deb` for Debian/Ubuntu, `.rpm` for Fedora, `PKGBUILD` & `.tar.gz` for Arch via BlueZ D-Bus), **macOS** (`arm64` & `x64` `.dmg` via CoreBluetooth), and **Windows 10/11** (`x64` Full & Lite EXEs via WinRT), powered by Avalonia UI 11
+- **Cross-Platform Desktop & Native BLE** — support for Linux (`.deb`, `.rpm`, `PKGBUILD`, `.tar.gz`), macOS (`arm64` & `x64` `.dmg`), and Windows 10/11 (`x64` Full & Lite EXEs) powered by Avalonia UI 11
 - **Headless CLI Mode** — added `--headless` (`--scan`, `--device <ID>`, `--simulate`)
-- **Automated Multi-OS CI & Auto-Release** — pushing to `main` automatically builds Windows, Linux, and macOS packages and publishes versioned GitHub Releases with `SHA256SUMS.txt`
-- **Multi-OS GitHub Updater & Impeccable Broadcast Polish** — OS-aware release asset matching, WCAG AA contrast, crisp tabular telemetry numerals, and zero anti-patterns
+- **Automated Multi-OS CI & Auto-Release** — multi-OS package builds with `SHA256SUMS.txt`
+- **Multi-OS GitHub Updater & Broadcast Polish** — OS-aware release asset matching and WCAG AA overlay typography
