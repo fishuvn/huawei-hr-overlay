@@ -287,7 +287,9 @@
                         </WrapPanel>
 
                         <WrapPanel>
-                            <ToggleButton x:Name="OptEcgCheck" Classes="chip" Content="ECG Waveform" IsChecked="True" IsCheckedChanged="ObsOption_Changed"/>
+                            <ToggleButton x:Name="OptEcgCheck" Classes="chip" Content="Heartbeat Waveform"
+                                          ToolTip.Tip="Illustrative heartbeat waveform (not a medical ECG)"
+                                          IsChecked="True" IsCheckedChanged="ObsOption_Changed"/>
                             <ToggleButton x:Name="OptZoneCheck" Classes="chip" Content="HR Zone" IsChecked="True" IsCheckedChanged="ObsOption_Changed"/>
                             <ToggleButton x:Name="OptStatsCheck" Classes="chip" Content="Min / Max" IsCheckedChanged="ObsOption_Changed"/>
                             <ToggleButton x:Name="OptNameCheck" Classes="chip" Content="Watch Name" IsCheckedChanged="ObsOption_Changed"/>

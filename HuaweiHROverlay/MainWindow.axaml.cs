@@ -1,5 +1,5 @@
+using System.Collections.Concurrent;
 using System.Collections.ObjectModel;
-using System.ComponentModel;
 using System.Diagnostics;
 using Avalonia;
 using Avalonia.Controls;
@@ -11,266 +11,6 @@ using HuaweiHROverlay.Core;
 
 namespace HuaweiHROverlay;
 
-public sealed class DiscoveredDeviceVm : INotifyPropertyChanged
-{
-    private BleDeviceInfo _info;
-    private bool _isConnected;
-
-    public DiscoveredDeviceVm(BleDeviceInfo info, bool isConnected)
-    {
-        _info = info;
-        _isConnected = isConnected;
-    }
-
-    public string Id => _info.Id;
-    public string DisplayName => _info.DisplayName;
-    public bool IsLikelyHrWatch => _info.IsLikelyHrWatch;
-    public string RssiDisplay => _info.RssiDisplay;
-    public string BadgeText => _info.BadgeText;
-    public string AddressSubtitle => $"{_info.FormattedAddress}  ·  ID {_info.Id}";
-
-    public string SignalLabel => _info.SignalBars switch
-    {
-        4 => "Strong signal",
-        3 => "Good signal",
-        2 => "Fair signal",
-        _ => "Weak signal"
-    };
-
-    public IBrush BadgeBgBrush => _info.HasHrService
-        ? new SolidColorBrush(Color.FromArgb(0x30, 0xFF, 0x3B, 0x5C))
-        : new SolidColorBrush(Color.FromRgb(0x1D, 0x22, 0x34));
-
-    public IBrush BadgeFgBrush => _info.HasHrService
-        ? new SolidColorBrush(Color.FromRgb(0xFF, 0x85, 0x9B))
-        : new SolidColorBrush(Color.FromRgb(0xB6, 0xC0, 0xD6));
-
-    public IBrush SignalBrush => _info.SignalBars switch
-    {
-        >= 3 => new SolidColorBrush(Color.FromRgb(0x22, 0xC5, 0x5E)),
-        2    => new SolidColorBrush(Color.FromRgb(0xFB, 0xBF, 0x24)),
-        _    => new SolidColorBrush(Color.FromRgb(0x94, 0xA3, 0xB8))
-    };
-
-    public bool IsConnected
-    {
-        get => _isConnected;
-        set
-        {
-            if (_isConnected == value) return;
-            _isConnected = value;
-            Notify(nameof(IsConnected));
-        }
-    }
-
-    public void UpdateFrom(BleDeviceInfo updated, bool isConnected)
-    {
-        _info = updated;
-        _isConnected = isConnected;
-        Notify(nameof(DisplayName));
-        Notify(nameof(RssiDisplay));
-        Notify(nameof(SignalLabel));
-        Notify(nameof(SignalBrush));
-        Notify(nameof(BadgeText));
-        Notify(nameof(BadgeBgBrush));
-        Notify(nameof(BadgeFgBrush));
-        Notify(nameof(IsConnected));
-    }
-
-    private void Notify(string prop) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(prop));
-    public event PropertyChangedEventHandler? PropertyChanged;
-}
-
-public sealed class ConnectedDeviceVm : INotifyPropertyChanged
-{
-    private int _bpm;
-    private bool _isReconnecting;
-    private bool _isStale;
-    private bool _isHero;
-    private string _copyButtonLabel = "Copy URL";
-    private long _sumBpm;
-    private int _sampleCount;
-    private DateTime? _lastReadingUtc;
-
-    public string Id { get; init; } = "";
-    public string Name { get; init; } = "";
-    public bool IsSimulated { get; init; }
-    public List<int> History { get; } = new(60);
-
-    public int MinBpm { get; private set; }
-    public int MaxBpm { get; private set; }
-    public int AvgBpm => _sampleCount > 0 ? (int)Math.Round((double)_sumBpm / _sampleCount) : 0;
-    public DateTime? LastReadingUtc => _lastReadingUtc;
-    public bool IsStale => _isStale;
-
-    public string TelemetryState => TelemetryFreshness.ResolveState(
-        connected: !_isReconnecting,
-        isReconnecting: _isReconnecting,
-        bpm: _bpm,
-        lastReadingUtc: _lastReadingUtc,
-        nowUtc: _isStale && _lastReadingUtc.HasValue
-            ? _lastReadingUtc.Value + TelemetryFreshness.DefaultStaleThreshold + TimeSpan.FromSeconds(1)
-            : DateTime.UtcNow);
-
-    public int Bpm
-    {
-        get => _bpm;
-        set => ApplyReading(value, DateTime.UtcNow);
-    }
-
-    public void ApplyReading(int bpm, DateTime timestampUtc)
-    {
-        _bpm = bpm;
-        _isReconnecting = false;
-        _isStale = false;
-        if (bpm > 0)
-        {
-            _lastReadingUtc = timestampUtc;
-            MinBpm = MinBpm == 0 ? bpm : Math.Min(MinBpm, bpm);
-            MaxBpm = Math.Max(MaxBpm, bpm);
-            _sumBpm += bpm;
-            _sampleCount++;
-            if (History.Count >= 45) History.RemoveAt(0);
-            History.Add(bpm);
-        }
-        else
-        {
-            _lastReadingUtc = null;
-        }
-        Notify(nameof(Bpm));
-        Notify(nameof(BpmDisplay));
-        Notify(nameof(BpmBrush));
-        Notify(nameof(SubtitleText));
-        Notify(nameof(StateDotBrush));
-        Notify(nameof(IsReconnecting));
-        Notify(nameof(IsStale));
-    }
-
-    /// <summary>
-    /// Clears the live BPM display while preserving Min/Avg/Max/History when signal drops.
-    /// </summary>
-    public void MarkReconnecting()
-    {
-        _isReconnecting = true;
-        _isStale = false;
-        _bpm = 0;
-        _lastReadingUtc = null;
-        Notify(nameof(IsReconnecting));
-        Notify(nameof(IsStale));
-        Notify(nameof(Bpm));
-        Notify(nameof(BpmDisplay));
-        Notify(nameof(BpmBrush));
-        Notify(nameof(SubtitleText));
-        Notify(nameof(StateDotBrush));
-    }
-
-    /// <summary>
-    /// Transitions from reconnecting to connected-waiting without showing stale pre-drop BPM as live.
-    /// </summary>
-    public void MarkReconnectedAwaitingPulse()
-    {
-        _isReconnecting = false;
-        _isStale = false;
-        _bpm = 0;
-        _lastReadingUtc = null;
-        Notify(nameof(IsReconnecting));
-        Notify(nameof(IsStale));
-        Notify(nameof(Bpm));
-        Notify(nameof(BpmDisplay));
-        Notify(nameof(BpmBrush));
-        Notify(nameof(SubtitleText));
-        Notify(nameof(StateDotBrush));
-    }
-
-    /// <summary>
-    /// Evaluates whether the last live reading has gone stale. Returns true when state changed.
-    /// </summary>
-    public bool RefreshFreshness(DateTime nowUtc, TimeSpan? threshold = null)
-    {
-        bool staleNow = !_isReconnecting
-            && _bpm > 0
-            && TelemetryFreshness.IsStale(_lastReadingUtc, nowUtc, threshold);
-
-        if (_isStale == staleNow) return false;
-        _isStale = staleNow;
-        Notify(nameof(IsStale));
-        Notify(nameof(SubtitleText));
-        Notify(nameof(StateDotBrush));
-        Notify(nameof(BpmBrush));
-        return true;
-    }
-
-    public bool IsReconnecting
-    {
-        get => _isReconnecting;
-        set
-        {
-            if (value) MarkReconnecting();
-            else MarkReconnectedAwaitingPulse();
-        }
-    }
-
-    public bool IsHero
-    {
-        get => _isHero;
-        set
-        {
-            if (_isHero == value) return;
-            _isHero = value;
-            Notify(nameof(IsHero));
-            Notify(nameof(RowBorderBrush));
-        }
-    }
-
-    public string CopyButtonLabel
-    {
-        get => _copyButtonLabel;
-        set
-        {
-            if (_copyButtonLabel == value) return;
-            _copyButtonLabel = value;
-            Notify(nameof(CopyButtonLabel));
-        }
-    }
-
-    public string BpmDisplay => (!_isReconnecting && _bpm > 0) ? _bpm.ToString() : "--";
-
-    public string SubtitleText => _isReconnecting
-        ? $"ID {Id}  ·  Signal lost — reconnecting…"
-        : (_isStale
-            ? $"ID {Id}  ·  Signal stale — waiting for fresh pulse…"
-            : (_bpm <= 0
-                ? $"ID {Id}  ·  Connected — awaiting pulse…"
-                : (IsSimulated ? "Simulated HR stream  ·  ID SIM" : $"ID {Id}  ·  Streaming live")));
-
-    public IBrush RowBorderBrush => _isHero
-        ? new SolidColorBrush(Color.FromArgb(0x70, 0x38, 0xBD, 0xF8))
-        : new SolidColorBrush(Color.FromRgb(0x24, 0x2A, 0x3E));
-
-    public IBrush StateDotBrush => _isReconnecting || _isStale
-        ? new SolidColorBrush(Color.FromRgb(0xF5, 0x9E, 0x0B))
-        : (_bpm > 0
-            ? new SolidColorBrush(Color.FromRgb(0x22, 0xC5, 0x5E))
-            : new SolidColorBrush(Color.FromRgb(0x38, 0xBD, 0xF8)));
-
-    public IBrush BpmBrush => _isStale
-        ? new SolidColorBrush(Color.FromRgb(0x94, 0xA3, 0xB8))
-        : MainWindow.GetZoneBrush(_bpm);
-
-    public void ResetStats()
-    {
-        MinBpm = _bpm > 0 ? _bpm : 0;
-        MaxBpm = _bpm > 0 ? _bpm : 0;
-        _sumBpm = _bpm > 0 ? _bpm : 0;
-        _sampleCount = _bpm > 0 ? 1 : 0;
-        History.Clear();
-        if (_bpm > 0) History.Add(_bpm);
-    }
-
-    private void Notify(string prop) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(prop));
-    public event PropertyChangedEventHandler? PropertyChanged;
-}
-
 public partial class MainWindow : Window
 {
     private BleHeartRateService? _ble;
@@ -278,32 +18,42 @@ public partial class MainWindow : Window
     private HttpOverlayServer? _httpServer;
     private readonly GitHubUpdateService _updater = new();
 
-    private readonly List<DiscoveredDeviceVm> _allDiscovered = [];
-    private readonly ObservableCollection<DiscoveredDeviceVm> _visibleDevices = [];
+    private readonly DeviceDiscoveryStore _discoveryStore = new();
+    private readonly ConcurrentDictionary<string, BleDeviceInfo> _pendingAds = new(StringComparer.OrdinalIgnoreCase);
     private readonly ObservableCollection<ConnectedDeviceVm> _connected = [];
     private ConnectedDeviceVm? _heroDevice;
     private string? _obsTargetDeviceId;
 
     private UpdateCheckResult? _latestUpdate;
     private CancellationTokenSource? _downloadCts;
+    private readonly CancellationTokenSource _windowCts = new();
     private bool _isApplyingUpdate;
+    private bool _isClosing;
+    private bool _shutdownCompleted;
 
-    private const string SimDeviceId = "SIM";
     private DispatcherTimer? _simTimer;
     private DispatcherTimer? _freshnessTimer;
-    private long _simSequence;
-    private readonly Random _rng = new();
-    private int _simBpm = 76;
-    private int _simDir = 1;
+    private DispatcherTimer? _discoveryFlushTimer;
+    private readonly HeartRateSimulator _simulator = new();
 
     public MainWindow()
     {
         InitializeComponent();
         VersionBadgeText.Text = $"v{GitHubUpdateService.GetCurrentVersionString()}";
-        DeviceList.ItemsSource = _visibleDevices;
+        DeviceList.ItemsSource = _discoveryStore.VisibleDevices;
         ConnectedList.ItemsSource = _connected;
         Opened += OnOpened;
         Closing += OnClosing;
+    }
+
+    private void PostUi(Action action)
+    {
+        if (_isClosing) return;
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_isClosing) return;
+            action();
+        });
     }
 
     private async void OnOpened(object? sender, EventArgs e)
@@ -314,7 +64,7 @@ public partial class MainWindow : Window
         {
             _wsServer = new WebSocketServer();
             _wsServer.ClientCountChanged += (_, count) =>
-                Dispatcher.UIThread.Post(() => WsClientCount.Text = count.ToString());
+                PostUi(() => WsClientCount.Text = count.ToString());
             _wsServer.Start();
         }
         catch (Exception ex)
@@ -340,13 +90,13 @@ public partial class MainWindow : Window
         };
         PlatformSubtitleText.Text = $"OBS Broadcast Studio  ·  {_ble.PlatformBackendName}";
 
-        _ble.HeartRateChanged += (_, r) => Dispatcher.UIThread.Post(() => OnHeartRateChanged(r));
-        _ble.DeviceDiscovered += (_, info) => Dispatcher.UIThread.Post(() => OnDeviceDiscovered(info));
-        _ble.StatusChanged += (_, msg) => Dispatcher.UIThread.Post(() => SetStatus(msg));
-        _ble.SessionAdded += (_, s) => Dispatcher.UIThread.Post(() => OnSessionAdded(s));
-        _ble.SessionRemoved += (_, s) => Dispatcher.UIThread.Post(() => OnSessionRemoved(s.DeviceId, s.DeviceName));
-        _ble.SessionReconnectStateChanged += (_, st) => Dispatcher.UIThread.Post(() => OnSessionReconnectChanged(st));
-        _ble.ScanningStoppedUnexpectedly += (_, _) => Dispatcher.UIThread.Post(OnScanStoppedUnexpectedly);
+        _ble.HeartRateChanged += (_, r) => PostUi(() => OnHeartRateChanged(r));
+        _ble.DeviceDiscovered += (_, info) => _pendingAds[info.Id] = info;
+        _ble.StatusChanged += (_, msg) => PostUi(() => SetStatus(msg));
+        _ble.SessionAdded += (_, s) => PostUi(() => OnSessionAdded(s));
+        _ble.SessionRemoved += (_, s) => PostUi(() => OnSessionRemoved(s.DeviceId, s.DeviceName));
+        _ble.SessionReconnectStateChanged += (_, st) => PostUi(() => OnSessionReconnectChanged(st));
+        _ble.ScanningStoppedUnexpectedly += (_, _) => PostUi(OnScanStoppedUnexpectedly);
 
         if (startupErrors.Count == 0)
         {
@@ -361,16 +111,53 @@ public partial class MainWindow : Window
 
         RefreshObsUrlBox();
 
+        _discoveryFlushTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(150) };
+        _discoveryFlushTimer.Tick += OnDiscoveryFlushTick;
+        _discoveryFlushTimer.Start();
+
         _freshnessTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(1) };
         _freshnessTimer.Tick += OnFreshnessTick;
         _freshnessTimer.Start();
 
-        await Task.Delay(1500);
-        await CheckForUpdatesInternalAsync(userInitiated: false);
+        try
+        {
+            await Task.Delay(1500, _windowCts.Token);
+            if (!_isClosing)
+                await CheckForUpdatesInternalAsync(userInitiated: false);
+        }
+        catch (OperationCanceledException)
+        {
+            // Window closed before initial update check.
+        }
+    }
+
+    private void OnDiscoveryFlushTick(object? sender, EventArgs e)
+    {
+        if (_isClosing || _pendingAds.IsEmpty) return;
+
+        bool visibleStructureChanged = false;
+        foreach (var key in _pendingAds.Keys.ToArray())
+        {
+            if (_pendingAds.TryRemove(key, out var info))
+            {
+                bool connected = _ble?.IsConnectedOrReconnecting(info.Id) ?? false;
+                if (_discoveryStore.Upsert(info, connected))
+                    visibleStructureChanged = true;
+            }
+        }
+
+        if (visibleStructureChanged)
+        {
+            UpdateEmptyScanState();
+            if (_ble?.IsScanning == true && _discoveryStore.VisibleDevices.Count > 0)
+                ScanStatus.Text = $"Found {_discoveryStore.VisibleDevices.Count} device(s) — select or double-click a watch to connect.";
+        }
     }
 
     private void OnFreshnessTick(object? sender, EventArgs e)
     {
+        if (_isClosing) return;
+
         DateTime now = DateTime.UtcNow;
         bool heroChanged = false;
         foreach (var vm in _connected)
@@ -391,12 +178,16 @@ public partial class MainWindow : Window
 
     private async Task CheckForUpdatesInternalAsync(bool userInitiated)
     {
+        if (_isClosing) return;
+
         CheckUpdateButton.IsEnabled = false;
         CheckUpdateButton.Content = "Checking…";
 
         try
         {
-            var result = await _updater.CheckForUpdatesAsync();
+            var result = await _updater.CheckForUpdatesAsync(_windowCts.Token);
+            if (_isClosing) return;
+
             _latestUpdate = result;
 
             if (result.IsUpdateAvailable)
@@ -414,23 +205,33 @@ public partial class MainWindow : Window
                 _ = ResetUpdateButtonLabelLaterAsync();
             }
         }
+        catch (OperationCanceledException)
+        {
+            // Window closing
+        }
         catch (Exception ex)
         {
+            if (_isClosing) return;
             CheckUpdateButton.Content = "Check Updates";
             if (userInitiated)
                 SetStatus($"Update check failed: {ex.Message}");
         }
         finally
         {
-            CheckUpdateButton.IsEnabled = true;
+            if (!_isClosing)
+                CheckUpdateButton.IsEnabled = true;
         }
     }
 
     private async Task ResetUpdateButtonLabelLaterAsync()
     {
-        await Task.Delay(3500);
-        if (_latestUpdate is not { IsUpdateAvailable: true })
-            CheckUpdateButton.Content = "Check Updates";
+        try
+        {
+            await Task.Delay(3500, _windowCts.Token);
+            if (!_isClosing && _latestUpdate is not { IsUpdateAvailable: true })
+                CheckUpdateButton.Content = "Check Updates";
+        }
+        catch (OperationCanceledException) { }
     }
 
     private void ShowUpdateBanner(UpdateCheckResult result)
@@ -454,7 +255,7 @@ public partial class MainWindow : Window
 
     private async void InstallUpdateButton_Click(object? sender, RoutedEventArgs e)
     {
-        if (_latestUpdate == null) return;
+        if (_isClosing || _latestUpdate == null) return;
         if (_latestUpdate.SelectedAsset == null)
         {
             OpenUrl(_latestUpdate.HtmlUrl);
@@ -462,7 +263,8 @@ public partial class MainWindow : Window
         }
 
         _downloadCts?.Cancel();
-        _downloadCts = new CancellationTokenSource();
+        _downloadCts?.Dispose();
+        _downloadCts = CancellationTokenSource.CreateLinkedTokenSource(_windowCts.Token);
 
         InstallUpdateButton.IsEnabled = false;
         DismissUpdateButton.IsEnabled = false;
@@ -473,6 +275,7 @@ public partial class MainWindow : Window
 
         var progress = new Progress<UpdateDownloadProgress>(p =>
         {
+            if (_isClosing) return;
             if (p.Percentage.HasValue)
                 UpdateProgressBar.Value = p.Percentage.Value;
             UpdateProgressText.Text = $"Downloading update: {p.Summary}";
@@ -482,6 +285,8 @@ public partial class MainWindow : Window
         {
             string stagedPath = await _updater.DownloadUpdateAsync(
                 _latestUpdate.SelectedAsset, progress, _downloadCts.Token);
+
+            if (_isClosing) return;
 
             UpdateProgressBar.Value = 100;
             UpdateProgressText.Text = "Checksum verified — applying update…";
@@ -499,17 +304,23 @@ public partial class MainWindow : Window
         }
         catch (OperationCanceledException)
         {
-            UpdateProgressText.Text = "Update download cancelled.";
-            SetStatus("Update download cancelled.");
+            if (!_isClosing)
+            {
+                UpdateProgressText.Text = "Update download cancelled.";
+                SetStatus("Update download cancelled.");
+            }
         }
         catch (Exception ex)
         {
-            UpdateProgressText.Text = $"Update failed: {ex.Message}";
-            SetStatus($"Update failed: {ex.Message}");
+            if (!_isClosing)
+            {
+                UpdateProgressText.Text = $"Update failed: {ex.Message}";
+                SetStatus($"Update failed: {ex.Message}");
+            }
         }
         finally
         {
-            if (!_isApplyingUpdate)
+            if (!_isApplyingUpdate && !_isClosing)
             {
                 InstallUpdateButton.IsEnabled = true;
                 DismissUpdateButton.IsEnabled = true;
@@ -539,57 +350,9 @@ public partial class MainWindow : Window
         _ = _wsServer?.BroadcastAsync(reading.DeviceId, reading.ToJson());
     }
 
-    private void OnDeviceDiscovered(BleDeviceInfo info)
-    {
-        bool connected = _ble?.IsConnectedOrReconnecting(info.Id) ?? false;
-        var existing = _allDiscovered.FirstOrDefault(d => d.Id == info.Id);
-        if (existing != null)
-        {
-            existing.UpdateFrom(info, connected);
-        }
-        else
-        {
-            var vm = new DiscoveredDeviceVm(info, connected);
-            if (vm.IsLikelyHrWatch)
-            {
-                int insertAt = _allDiscovered.TakeWhile(d => d.IsLikelyHrWatch).Count();
-                _allDiscovered.Insert(insertAt, vm);
-            }
-            else
-            {
-                _allDiscovered.Add(vm);
-            }
-        }
-        RebuildVisibleDeviceList();
-    }
-
-    private void RebuildVisibleDeviceList()
-    {
-        string? selectedId = (DeviceList.SelectedItem as DiscoveredDeviceVm)?.Id;
-        bool hrOnly = HrOnlyFilterCheck.IsChecked == true;
-
-        var filtered = hrOnly
-            ? _allDiscovered.Where(d => d.IsLikelyHrWatch).ToList()
-            : _allDiscovered;
-
-        _visibleDevices.Clear();
-        foreach (var item in filtered)
-            _visibleDevices.Add(item);
-
-        if (selectedId != null)
-        {
-            var match = _visibleDevices.FirstOrDefault(d => d.Id == selectedId);
-            if (match != null) DeviceList.SelectedItem = match;
-        }
-
-        UpdateEmptyScanState();
-        if (_ble?.IsScanning == true && _visibleDevices.Count > 0)
-            ScanStatus.Text = $"Found {_visibleDevices.Count} device(s) — select or double-click a watch to connect.";
-    }
-
     private void UpdateEmptyScanState()
     {
-        if (_visibleDevices.Count > 0)
+        if (_discoveryStore.VisibleDevices.Count > 0)
         {
             EmptyScanOverlay.IsVisible = false;
             return;
@@ -603,7 +366,7 @@ public partial class MainWindow : Window
                 : "Scanning nearby Bluetooth LE devices…";
             EmptyScanSubtitle.Text = "Keep your watch screen awake with Settings -> HR Data Broadcasts enabled.";
         }
-        else if (_allDiscovered.Count > 0 && HrOnlyFilterCheck.IsChecked == true)
+        else if (_discoveryStore.TotalCount > 0 && HrOnlyFilterCheck.IsChecked == true)
         {
             EmptyScanTitle.Text = "No HR wearables matched filter";
             EmptyScanSubtitle.Text = "Uncheck 'HR Only' to inspect all discovered Bluetooth LE devices.";
@@ -707,8 +470,7 @@ public partial class MainWindow : Window
 
     private void SyncDiscoveredConnectionStates()
     {
-        foreach (var d in _allDiscovered)
-            d.IsConnected = _ble?.IsConnectedOrReconnecting(d.Id) ?? false;
+        _discoveryStore.SyncConnectionStates(id => _ble?.IsConnectedOrReconnecting(id) ?? false);
     }
 
     private void RefreshConnectedCardVisibility()
@@ -729,9 +491,9 @@ public partial class MainWindow : Window
 
     private async void ScanButton_Click(object? sender, RoutedEventArgs e)
     {
-        if (_ble == null) return;
-        _allDiscovered.Clear();
-        _visibleDevices.Clear();
+        if (_ble == null || _isClosing) return;
+        _pendingAds.Clear();
+        _discoveryStore.Clear();
         ScanButton.IsEnabled = false;
         StopScanButton.IsEnabled = true;
         ScanningPulseDot.IsVisible = true;
@@ -739,21 +501,28 @@ public partial class MainWindow : Window
         UpdateEmptyScanState();
 
         await _ble.StartScanningAsync();
-        if (!_ble.IsScanning)
+        if (!_isClosing && !_ble.IsScanning)
             OnScanStoppedUnexpectedly();
     }
 
     private async void StopScanButton_Click(object? sender, RoutedEventArgs e)
     {
         if (_ble != null) await _ble.StopScanningAsync();
+        if (_isClosing) return;
         ScanButton.IsEnabled = true;
         StopScanButton.IsEnabled = false;
         ScanningPulseDot.IsVisible = false;
-        ScanStatus.Text = $"Scan paused. {_visibleDevices.Count} device(s) listed.";
+        ScanStatus.Text = $"Scan paused. {_discoveryStore.VisibleDevices.Count} device(s) listed.";
         UpdateEmptyScanState();
     }
 
-    private void HrOnlyFilter_Changed(object? sender, RoutedEventArgs e) => RebuildVisibleDeviceList();
+    private void HrOnlyFilter_Changed(object? sender, RoutedEventArgs e)
+    {
+        _discoveryStore.SetHrOnlyFilter(HrOnlyFilterCheck.IsChecked == true);
+        UpdateEmptyScanState();
+        if (_ble?.IsScanning == true && _discoveryStore.VisibleDevices.Count > 0)
+            ScanStatus.Text = $"Found {_discoveryStore.VisibleDevices.Count} device(s) — select or double-click a watch to connect.";
+    }
 
     private void AutoReconnect_Changed(object? sender, RoutedEventArgs e)
     {
@@ -791,13 +560,14 @@ public partial class MainWindow : Window
 
     private async Task ConnectSelectedDeviceAsync(DiscoveredDeviceVm device)
     {
-        if (_ble == null || _ble.IsConnectedOrReconnecting(device.Id)) return;
+        if (_ble == null || _isClosing || _ble.IsConnectedOrReconnecting(device.Id)) return;
 
         ConnectButton.IsEnabled = false;
         ConnectButton.Content = "Connecting…";
         SetStatus($"Connecting to {device.DisplayName}…");
 
-        bool ok = await _ble.ConnectAsync(device.Id, device.DisplayName);
+        bool ok = await _ble.ConnectAsync(device.Id, device.DisplayName, _windowCts.Token);
+        if (_isClosing) return;
 
         SetStatus(ok
             ? $"{device.DisplayName} streaming live ({_connected.Count} active)."
@@ -823,11 +593,16 @@ public partial class MainWindow : Window
         RefreshObsUrlBox();
         string url = BuildOverlayUrl(vm.Id);
         await CopyTextToClipboardAsync(url);
+        if (_isClosing) return;
         SetStatus($"Copied OBS URL for {vm.Name}: {url}");
 
         vm.CopyButtonLabel = "Copied";
-        await Task.Delay(1600);
-        vm.CopyButtonLabel = "Copy URL";
+        try
+        {
+            await Task.Delay(1600, _windowCts.Token);
+            if (!_isClosing) vm.CopyButtonLabel = "Copy URL";
+        }
+        catch (OperationCanceledException) { }
     }
 
     private void PreviewDeviceUrl_Click(object? sender, RoutedEventArgs e)
@@ -842,7 +617,7 @@ public partial class MainWindow : Window
         e.Handled = true;
         if ((sender as StyledElement)?.DataContext is not ConnectedDeviceVm vm) return;
 
-        if (vm.Id == SimDeviceId)
+        if (vm.Id == HeartRateSimulator.DeviceId)
         {
             SimMode.IsChecked = false;
             return;
@@ -882,33 +657,35 @@ public partial class MainWindow : Window
 
     private string BuildOverlayUrl(string? deviceId)
     {
-        string basePath = string.IsNullOrWhiteSpace(deviceId)
-            ? $"http://localhost:{HttpOverlayServer.Port}/"
-            : $"http://localhost:{HttpOverlayServer.Port}/overlay/{deviceId}";
+        string theme = "glass";
+        if (ThemeMinimalRadio?.IsChecked == true) theme = "minimal";
+        else if (ThemeNeonRadio?.IsChecked == true) theme = "neon";
+        else if (ThemePillRadio?.IsChecked == true) theme = "pill";
 
-        var query = new List<string>();
-
-        if (ThemeMinimalRadio?.IsChecked == true) query.Add("theme=minimal");
-        else if (ThemeNeonRadio?.IsChecked == true) query.Add("theme=neon");
-        else if (ThemePillRadio?.IsChecked == true) query.Add("theme=pill");
-
-        if (OptEcgCheck?.IsChecked == false) query.Add("ecg=0");
-        if (OptZoneCheck?.IsChecked == false) query.Add("zone=0");
-        if (OptStatsCheck?.IsChecked == true) query.Add("stats=1");
-        if (OptNameCheck?.IsChecked == true) query.Add("name=1");
-        if (OptAutoHideCheck?.IsChecked == true) query.Add("autohide=1");
-
-        return query.Count == 0 ? basePath : $"{basePath}?{string.Join("&", query)}";
+        return ObsOverlayUrlBuilder.Build(new ObsOverlayOptions(
+            DeviceId: deviceId,
+            Theme: theme,
+            ShowWaveform: OptEcgCheck?.IsChecked != false,
+            ShowZone: OptZoneCheck?.IsChecked != false,
+            ShowStats: OptStatsCheck?.IsChecked == true,
+            ShowName: OptNameCheck?.IsChecked == true,
+            AutoHideOffline: OptAutoHideCheck?.IsChecked == true,
+            HttpPort: _httpServer?.ListeningPort ?? HttpOverlayServer.Port));
     }
 
     private async void CopyUrl_Click(object? sender, RoutedEventArgs e)
     {
         await CopyTextToClipboardAsync(OverlayUrlBox.Text ?? "");
+        if (_isClosing) return;
         SetStatus("OBS Browser Source URL copied to clipboard.");
 
         CopyUrlButton.Content = "Copied";
-        await Task.Delay(1700);
-        CopyUrlButton.Content = "Copy URL";
+        try
+        {
+            await Task.Delay(1700, _windowCts.Token);
+            if (!_isClosing) CopyUrlButton.Content = "Copy URL";
+        }
+        catch (OperationCanceledException) { }
     }
 
     private void OpenBrowser_Click(object? sender, RoutedEventArgs e) => OpenUrl(OverlayUrlBox.Text ?? "");
@@ -924,16 +701,24 @@ public partial class MainWindow : Window
 
     private void SimMode_Changed(object? sender, RoutedEventArgs e)
     {
+        if (_isClosing) return;
+
         if (SimMode.IsChecked == true)
         {
+            _simTimer?.Stop();
             _simTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(950) };
             _simTimer.Tick += SimTick;
             _simTimer.Start();
 
-            var vm = _connected.FirstOrDefault(c => c.Id == SimDeviceId);
+            var vm = _connected.FirstOrDefault(c => c.Id == HeartRateSimulator.DeviceId);
             if (vm == null)
             {
-                vm = new ConnectedDeviceVm { Id = SimDeviceId, Name = "Simulator", IsSimulated = true };
+                vm = new ConnectedDeviceVm
+                {
+                    Id = HeartRateSimulator.DeviceId,
+                    Name = HeartRateSimulator.DeviceName,
+                    IsSimulated = true
+                };
                 _connected.Add(vm);
             }
 
@@ -950,36 +735,22 @@ public partial class MainWindow : Window
         {
             _simTimer?.Stop();
             _simTimer = null;
-            OnSessionRemoved(SimDeviceId, "Simulator");
+            OnSessionRemoved(HeartRateSimulator.DeviceId, HeartRateSimulator.DeviceName);
             SetStatus("Simulator stopped.");
         }
     }
 
     private void SimTick(object? sender, EventArgs e)
     {
-        _simBpm += _simDir * _rng.Next(1, 5);
-        if (_simBpm >= 166 || _rng.Next(0, 9) == 0) _simDir = -1;
-        if (_simBpm <= 58  || _rng.Next(0, 9) == 0) _simDir = 1;
-        _simBpm = Math.Clamp(_simBpm, 54, 182);
+        if (_isClosing) return;
 
-        long seq = ++_simSequence;
-        var now = DateTime.UtcNow;
-        var vm = _connected.FirstOrDefault(c => c.Id == SimDeviceId);
-        if (vm != null) vm.ApplyReading(_simBpm, now);
-        if (_heroDevice?.Id == SimDeviceId) RefreshHeroTelemetry();
+        var reading = _simulator.NextReading(DateTime.UtcNow);
+        var vm = _connected.FirstOrDefault(c => c.Id == HeartRateSimulator.DeviceId);
+        if (vm != null) vm.ApplyReading(reading.Bpm, reading.Timestamp);
+        if (_heroDevice?.Id == HeartRateSimulator.DeviceId) RefreshHeroTelemetry();
 
-        _httpServer?.UpdateBpm(SimDeviceId, _simBpm, true, "Simulator", seq);
-        _ = _wsServer?.BroadcastAsync(SimDeviceId,
-            new HeartRateReading
-            {
-                Bpm = _simBpm,
-                Connected = true,
-                Timestamp = now,
-                DeviceId = SimDeviceId,
-                DeviceName = "Simulator",
-                Sequence = seq,
-                State = TelemetryStates.Live
-            }.ToJson());
+        _httpServer?.UpdateBpm(reading.DeviceId, reading.Bpm, true, reading.DeviceName, reading.Sequence);
+        _ = _wsServer?.BroadcastAsync(reading.DeviceId, reading.ToJson());
     }
 
     // ── Hero Telemetry & Sparkline ────────────────────────────────────────
@@ -1054,7 +825,7 @@ public partial class MainWindow : Window
         }
 
         LiveBpm.Text = bpm.ToString();
-        (string zoneName, Color zoneColor) = GetZoneDetails(bpm);
+        (string zoneName, Color zoneColor) = ConnectedDeviceVm.GetZoneDetails(bpm);
 
         var zoneBrush = new SolidColorBrush(zoneColor);
         LiveBpm.Foreground = zoneBrush;
@@ -1107,18 +878,6 @@ public partial class MainWindow : Window
         SparklineFill.Points = fillPts;
     }
 
-    internal static (string Name, Color Color) GetZoneDetails(int bpm) => bpm switch
-    {
-        <= 0  => ("No signal",     Color.FromRgb(0x94, 0xA3, 0xB8)),
-        < 100 => ("Rest Zone",     Color.FromRgb(0x38, 0xBD, 0xF8)),
-        < 130 => ("Fat Burn Zone", Color.FromRgb(0x34, 0xD3, 0x99)),
-        < 160 => ("Cardio Zone",   Color.FromRgb(0xFB, 0xBF, 0x24)),
-        _     => ("Peak Zone",     Color.FromRgb(0xFF, 0x47, 0x66))
-    };
-
-    internal static IBrush GetZoneBrush(int bpm) =>
-        new SolidColorBrush(GetZoneDetails(bpm).Color);
-
     private void UpdateHeaderConnectionBadge()
     {
         if (_connected.Count == 0)
@@ -1169,14 +928,63 @@ public partial class MainWindow : Window
         catch { }
     }
 
-    private async void OnClosing(object? sender, WindowClosingEventArgs e)
+    private void OnClosing(object? sender, WindowClosingEventArgs e)
     {
-        _downloadCts?.Cancel();
-        _simTimer?.Stop();
-        _freshnessTimer?.Stop();
-        _updater.Dispose();
-        if (_ble != null) await _ble.DisposeAsync();
-        if (_wsServer != null) await _wsServer.DisposeAsync();
-        if (_httpServer != null) await _httpServer.DisposeAsync();
+        if (_shutdownCompleted)
+            return;
+
+        // Defer window close until BLE sessions and local HTTP/WS servers finish clean async disposal.
+        e.Cancel = true;
+
+        if (_isClosing)
+            return;
+
+        _isClosing = true;
+        _ = ShutdownAndCloseAsync();
+    }
+
+    private async Task ShutdownAndCloseAsync()
+    {
+        try
+        {
+            _windowCts.Cancel();
+            _downloadCts?.Cancel();
+
+            _simTimer?.Stop();
+            _freshnessTimer?.Stop();
+            _discoveryFlushTimer?.Stop();
+            _pendingAds.Clear();
+
+            var ble = _ble;
+            _ble = null;
+            var ws = _wsServer;
+            _wsServer = null;
+            var http = _httpServer;
+            _httpServer = null;
+
+            await DisposeWithTimeoutAsync(ble, TimeSpan.FromSeconds(4));
+            await DisposeWithTimeoutAsync(ws, TimeSpan.FromSeconds(3));
+            await DisposeWithTimeoutAsync(http, TimeSpan.FromSeconds(3));
+
+            _updater.Dispose();
+            _downloadCts?.Dispose();
+            _windowCts.Dispose();
+        }
+        catch { /* ensure window always closes cleanly */ }
+        finally
+        {
+            _shutdownCompleted = true;
+            Dispatcher.UIThread.Post(Close);
+        }
+    }
+
+    private static async Task DisposeWithTimeoutAsync(IAsyncDisposable? resource, TimeSpan timeout)
+    {
+        if (resource == null) return;
+        try
+        {
+            await resource.DisposeAsync().AsTask().WaitAsync(timeout);
+        }
+        catch { /* best-effort bounded shutdown */ }
     }
 }

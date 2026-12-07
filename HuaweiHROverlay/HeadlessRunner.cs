@@ -79,24 +79,12 @@ internal static class HeadlessRunner
         if (simulate)
         {
             Console.WriteLine("Simulating heart rate (Ctrl+C to exit)...");
-            int bpm = 76, dir = 1;
-            long simSeq = 0;
+            var simulator = new HeartRateSimulator();
             while (!cts.IsCancellationRequested)
             {
-                bpm = Math.Clamp(bpm + dir * Random.Shared.Next(1, 5), 56, 178);
-                if (bpm >= 165 || Random.Shared.Next(0, 8) == 0) dir = -1;
-                if (bpm <= 60 || Random.Shared.Next(0, 8) == 0) dir = 1;
-                long seq = ++simSeq;
-                http.UpdateBpm("SIM", bpm, true, "Simulator", seq);
-                await ws.BroadcastAsync("SIM", new HeartRateReading
-                {
-                    Bpm = bpm,
-                    Connected = true,
-                    DeviceId = "SIM",
-                    DeviceName = "Simulator",
-                    Sequence = seq,
-                    State = TelemetryStates.Live
-                }.ToJson());
+                var reading = simulator.NextReading(DateTime.UtcNow);
+                http.UpdateBpm(reading.DeviceId, reading.Bpm, true, reading.DeviceName, reading.Sequence);
+                await ws.BroadcastAsync(reading.DeviceId, reading.ToJson());
                 try { await Task.Delay(1000, cts.Token); } catch (OperationCanceledException) { break; }
             }
             return 0;
