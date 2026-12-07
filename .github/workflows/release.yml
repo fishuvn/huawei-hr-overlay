@@ -21,8 +21,9 @@ concurrency:
   group: ci-release-${{ github.ref }}
   cancel-in-progress: false
 
+# Least-privilege default: read-only unless explicitly elevated on publish-release
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   # ── 1. Resolve Semantic Version & Release Gate ───────────────────────────
@@ -83,23 +84,67 @@ jobs:
           echo "should_release=${SHOULD_RELEASE}" >> "$GITHUB_OUTPUT"
           echo "Resolved version: ${VER} (tag: ${TAG}, should_release: ${SHOULD_RELEASE})"
 
-  # ── 2. Build Windows (Full & Lite Single-File EXEs) ──────────────────────
+  # ── 2. Automated Tests, Overlay Syntax Check & Vulnerability Audit ───────
+  test:
+    name: Automated Tests & Package Audit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "10.0.x"
+
+      - name: Restore solution
+        run: dotnet restore HuaweiHROverlay.sln
+
+      - name: Run unit and integration test suite
+        run: dotnet test HuaweiHROverlay.sln -c Release --no-restore --verbosity normal
+
+      - name: Check NuGet packages for known vulnerabilities
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT=$(dotnet list HuaweiHROverlay.sln package --vulnerable --include-transitive)
+          echo "$OUT"
+          if echo "$OUT" | grep -qi "has the following vulnerable packages"; then
+            echo "::error::Vulnerable NuGet package detected."
+            exit 1
+          fi
+
+      - name: Validate embedded OBS overlay script syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          node -e '
+            const fs = require("fs");
+            const html = fs.readFileSync("HuaweiHROverlay/Assets/overlay.html", "utf8");
+            const m = html.match(/<script>([\s\S]*?)<\/script>/);
+            if (!m) throw new Error("Missing <script> block in overlay.html");
+            new Function(m[1]);
+            console.log("overlay.html inline script syntax OK");
+          '
+
+  # ── 3. Build Windows (Full & Lite Single-File EXEs) ──────────────────────
   build-windows:
     name: Build Windows (x64)
-    needs: resolve-version
+    needs: [resolve-version, test]
     runs-on: windows-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup .NET 8 SDK
+      - name: Setup .NET 10 SDK
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: "8.0.x"
+          dotnet-version: "10.0.x"
 
-      - name: Publish Windows Full & Lite EXEs
+      - name: Publish & Verify Windows Full & Lite EXEs
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           $ver = "${{ needs.resolve-version.outputs.version }}"
           $tag = "${{ needs.resolve-version.outputs.tag }}"
           New-Item -ItemType Directory -Force -Path ./dist-windows | Out-Null
@@ -124,8 +169,16 @@ jobs:
             -p:Version=$ver `
             -o ./publish-win-lite
 
-          Move-Item ./publish-win-full/HuaweiHROverlay.exe "./dist-windows/HuaweiHROverlay-$tag-win-x64.exe" -Force
-          Move-Item ./publish-win-lite/HuaweiHROverlay.exe "./dist-windows/HuaweiHROverlay-$tag-win-x64-lite.exe" -Force
+          $fullOut = "./dist-windows/HuaweiHROverlay-$tag-win-x64.exe"
+          $liteOut = "./dist-windows/HuaweiHROverlay-$tag-win-x64-lite.exe"
+          Move-Item ./publish-win-full/HuaweiHROverlay.exe $fullOut -Force
+          Move-Item ./publish-win-lite/HuaweiHROverlay.exe $liteOut -Force
+
+          foreach ($f in @($fullOut, $liteOut)) {
+            if (-not (Test-Path $f) -or (Get-Item $f).Length -lt 65536) {
+              throw "Missing or unexpectedly small Windows artifact: $f"
+            }
+          }
           Get-ChildItem ./dist-windows | Select-Object Name, @{N='MB';E={[math]::Round($_.Length/1MB,2)}}
 
       - name: Upload Windows artifacts
@@ -135,10 +188,10 @@ jobs:
           path: ./dist-windows/*
           if-no-files-found: error
 
-  # ── 3. Build Linux (Debian .deb, Fedora .rpm, Arch/Portable .tar.gz) ─────
+  # ── 4. Build Linux (Debian .deb, Fedora .rpm, Arch/Portable .tar.gz) ─────
   build-linux:
     name: Build Linux (Debian, Fedora, Arch)
-    needs: resolve-version
+    needs: [resolve-version, test]
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -147,16 +200,17 @@ jobs:
       - name: Install RPM packaging tools
         run: sudo apt-get update && sudo apt-get install -y rpm
 
-      - name: Setup .NET 8 SDK
+      - name: Setup .NET 10 SDK
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: "8.0.x"
+          dotnet-version: "10.0.x"
 
-      - name: Publish & Package Linux Bundles
+      - name: Publish, Package & Verify Linux Bundles
         shell: bash
         run: |
           set -euo pipefail
           VER="${{ needs.resolve-version.outputs.version }}"
+          TAG="${{ needs.resolve-version.outputs.tag }}"
           mkdir -p ./dist-linux
 
           dotnet publish HuaweiHROverlay/HuaweiHROverlay.csproj \
@@ -177,6 +231,11 @@ jobs:
           ./packaging/linux/build-tarball.sh "$VER" ./publish-linux/HuaweiHROverlay ./dist-linux
 
           sed "s/^pkgver=.*/pkgver=${VER}/" packaging/arch/PKGBUILD > ./dist-linux/PKGBUILD
+
+          test -s "./dist-linux/HuaweiHROverlay-${TAG}-linux-x64.deb"
+          test -s "./dist-linux/HuaweiHROverlay-${TAG}-linux-x64.rpm"
+          test -s "./dist-linux/HuaweiHROverlay-${TAG}-linux-x64.tar.gz"
+          test -s "./dist-linux/PKGBUILD"
           ls -lh ./dist-linux
 
       - name: Upload Linux artifacts
@@ -186,25 +245,26 @@ jobs:
           path: ./dist-linux/*
           if-no-files-found: error
 
-  # ── 4. Build macOS (Apple Silicon arm64 & Intel x64 DMGs) ────────────────
+  # ── 5. Build macOS (Apple Silicon arm64 & Intel x64 DMGs) ────────────────
   build-macos:
     name: Build macOS (arm64 & x64)
-    needs: resolve-version
+    needs: [resolve-version, test]
     runs-on: macos-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup .NET 8 SDK
+      - name: Setup .NET 10 SDK
         uses: actions/setup-dotnet@v4
         with:
-          dotnet-version: "8.0.x"
+          dotnet-version: "10.0.x"
 
-      - name: Publish & Package macOS App Bundles
+      - name: Publish, Package & Verify macOS App Bundles
         shell: bash
         run: |
           set -euo pipefail
           VER="${{ needs.resolve-version.outputs.version }}"
+          TAG="${{ needs.resolve-version.outputs.tag }}"
           mkdir -p ./dist-macos
           chmod +x packaging/macos/*.sh
 
@@ -230,6 +290,9 @@ jobs:
             -o ./publish-macos-x64
 
           ./packaging/macos/build-macos-app.sh "$VER" x64 ./publish-macos-x64 ./dist-macos
+
+          test -s "./dist-macos/HuaweiHROverlay-${TAG}-macos-arm64.dmg"
+          test -s "./dist-macos/HuaweiHROverlay-${TAG}-macos-x64.dmg"
           ls -lh ./dist-macos
 
       - name: Upload macOS artifacts
@@ -239,16 +302,19 @@ jobs:
           path: ./dist-macos/*
           if-no-files-found: error
 
-  # ── 5. Automatic GitHub Release ──────────────────────────────────────────
+  # ── 6. Automatic GitHub Release ──────────────────────────────────────────
   publish-release:
     name: Auto Publish GitHub Release
     needs:
       - resolve-version
+      - test
       - build-windows
       - build-linux
       - build-macos
     if: needs.resolve-version.outputs.should_release == 'true'
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download all platform artifacts
         uses: actions/download-artifact@v4
@@ -256,9 +322,23 @@ jobs:
           path: ./release-assets
           merge-multiple: true
 
-      - name: Generate SHA256SUMS.txt
+      - name: Verify artifacts and generate SHA256SUMS.txt
+        shell: bash
         run: |
+          set -euo pipefail
+          TAG="${{ needs.resolve-version.outputs.tag }}"
           cd ./release-assets
+          for f in \
+            "HuaweiHROverlay-${TAG}-win-x64.exe" \
+            "HuaweiHROverlay-${TAG}-win-x64-lite.exe" \
+            "HuaweiHROverlay-${TAG}-linux-x64.deb" \
+            "HuaweiHROverlay-${TAG}-linux-x64.rpm" \
+            "HuaweiHROverlay-${TAG}-linux-x64.tar.gz" \
+            "HuaweiHROverlay-${TAG}-macos-arm64.dmg" \
+            "HuaweiHROverlay-${TAG}-macos-x64.dmg" \
+            "PKGBUILD"; do
+            test -s "$f" || { echo "::error::Missing release artifact $f"; exit 1; }
+          done
           sha256sum HuaweiHROverlay-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
@@ -275,14 +355,14 @@ jobs:
             | Platform | Package | Notes |
             |----------|---------|-------|
             | **Windows 10/11 (Recommended)** | `HuaweiHROverlay-${{ needs.resolve-version.outputs.tag }}-win-x64.exe` | Self-contained single EXE — just download and run |
-            | **Windows 10/11 (Lite)** | `HuaweiHROverlay-${{ needs.resolve-version.outputs.tag }}-win-x64-lite.exe` | Smaller EXE for machines with .NET 8 Runtime |
+            | **Windows 10/11 (Lite)** | `HuaweiHROverlay-${{ needs.resolve-version.outputs.tag }}-win-x64-lite.exe` | Smaller EXE for machines with .NET 10 Runtime |
             | **Debian / Ubuntu / Mint** | `HuaweiHROverlay-${{ needs.resolve-version.outputs.tag }}-linux-x64.deb` | `sudo apt install ./HuaweiHROverlay-${{ needs.resolve-version.outputs.tag }}-linux-x64.deb` |
             | **Fedora / RHEL / Nobara** | `HuaweiHROverlay-${{ needs.resolve-version.outputs.tag }}-linux-x64.rpm` | `sudo dnf install ./HuaweiHROverlay-${{ needs.resolve-version.outputs.tag }}-linux-x64.rpm` |
             | **Arch Linux / Portable Linux** | `HuaweiHROverlay-${{ needs.resolve-version.outputs.tag }}-linux-x64.tar.gz` & `PKGBUILD` | Extract & run `./install.sh`, or `makepkg -si` with `PKGBUILD` |
             | **macOS (Apple Silicon M1–M4)** | `HuaweiHROverlay-${{ needs.resolve-version.outputs.tag }}-macos-arm64.dmg` | Drag `Huawei HR Overlay.app` to Applications |
             | **macOS (Intel)** | `HuaweiHROverlay-${{ needs.resolve-version.outputs.tag }}-macos-x64.dmg` | Drag `Huawei HR Overlay.app` to Applications |
 
-            > **macOS Gatekeeper note:** Because builds are open-source and ad-hoc signed without a paid Apple Developer ID, run `xattr -cr "/Applications/Huawei HR Overlay.app"` once if macOS blocks first launch.
+            > **macOS Gatekeeper note:** Because builds are open-source and ad-hoc signed without a paid Apple Developer ID or notarization, run `xattr -cr "/Applications/Huawei HR Overlay.app"` once if macOS blocks first launch.
           files: |
             ./release-assets/*
           draft: false
