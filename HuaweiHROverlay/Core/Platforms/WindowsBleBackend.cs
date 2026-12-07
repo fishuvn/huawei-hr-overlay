@@ -9,7 +9,9 @@ namespace HuaweiHROverlay.Core.Platforms;
 
 public sealed class WindowsBleBackend : IBlePlatformBackend
 {
+    private readonly object _watcherLock = new();
     private BluetoothLEAdvertisementWatcher? _watcher;
+    private int _disposed;
 
     public string PlatformName => "Windows WinRT BLE";
     public bool IsScanning { get; private set; }
@@ -20,32 +22,69 @@ public sealed class WindowsBleBackend : IBlePlatformBackend
 
     public Task StartScanningAsync()
     {
-        if (IsScanning) return Task.CompletedTask;
+        if (Volatile.Read(ref _disposed) != 0) return Task.CompletedTask;
 
-        _watcher = new BluetoothLEAdvertisementWatcher
+        lock (_watcherLock)
         {
-            ScanningMode = BluetoothLEScanningMode.Active
-        };
-        _watcher.Received += OnReceived;
-        _watcher.Stopped += OnStopped;
-        _watcher.Start();
-        IsScanning = true;
+            if (IsScanning) return Task.CompletedTask;
+
+            BluetoothLEAdvertisementWatcher? watcher = null;
+            try
+            {
+                watcher = new BluetoothLEAdvertisementWatcher
+                {
+                    ScanningMode = BluetoothLEScanningMode.Active
+                };
+                watcher.Received += OnReceived;
+                watcher.Stopped += OnStopped;
+                watcher.Start();
+                _watcher = watcher;
+                IsScanning = true;
+            }
+            catch (Exception ex)
+            {
+                if (watcher != null)
+                {
+                    watcher.Received -= OnReceived;
+                    watcher.Stopped -= OnStopped;
+                    try { watcher.Stop(); } catch { }
+                }
+                _watcher = null;
+                IsScanning = false;
+                StatusMessage?.Invoke(this, $"Windows BLE scanner could not start: {ex.Message}. Ensure Bluetooth is enabled.");
+                ScanStoppedUnexpectedly?.Invoke(this, EventArgs.Empty);
+            }
+        }
+
         return Task.CompletedTask;
     }
 
     public Task StopScanningAsync()
     {
-        if (_watcher == null || !IsScanning) return Task.CompletedTask;
-        _watcher.Stop();
-        _watcher.Received -= OnReceived;
-        _watcher.Stopped -= OnStopped;
-        _watcher = null;
-        IsScanning = false;
+        BluetoothLEAdvertisementWatcher? watcher;
+        lock (_watcherLock)
+        {
+            watcher = _watcher;
+            _watcher = null;
+            if (!IsScanning && watcher == null) return Task.CompletedTask;
+            IsScanning = false;
+        }
+
+        if (watcher != null)
+        {
+            watcher.Received -= OnReceived;
+            watcher.Stopped -= OnStopped;
+            try { watcher.Stop(); } catch { }
+        }
+
         return Task.CompletedTask;
     }
 
     public async Task<IBleGattSession?> ConnectAsync(string deviceId, string deviceName, CancellationToken ct = default)
     {
+        if (Volatile.Read(ref _disposed) != 0 || ct.IsCancellationRequested)
+            return null;
+
         if (!ulong.TryParse(deviceId, NumberStyles.HexNumber, null, out ulong address))
         {
             StatusMessage?.Invoke(this, "Invalid Bluetooth hex address.");
@@ -53,10 +92,10 @@ public sealed class WindowsBleBackend : IBlePlatformBackend
         }
 
         var session = new WindowsGattSession(deviceId, deviceName);
-        bool ok = await session.OpenAsync(address, msg => StatusMessage?.Invoke(this, msg));
+        bool ok = await session.OpenAsync(address, msg => StatusMessage?.Invoke(this, msg), ct).ConfigureAwait(false);
         if (!ok)
         {
-            await session.DisposeAsync();
+            await session.DisposeAsync().ConfigureAwait(false);
             return null;
         }
         return session;
@@ -64,6 +103,8 @@ public sealed class WindowsBleBackend : IBlePlatformBackend
 
     private void OnReceived(BluetoothLEAdvertisementWatcher sender, BluetoothLEAdvertisementReceivedEventArgs args)
     {
+        if (Volatile.Read(ref _disposed) != 0) return;
+
         ulong addr = args.BluetoothAddress;
         string id = addr.ToString("X12");
         string? name = args.Advertisement.LocalName?.Trim();
@@ -75,15 +116,22 @@ public sealed class WindowsBleBackend : IBlePlatformBackend
 
     private void OnStopped(BluetoothLEAdvertisementWatcher sender, BluetoothLEAdvertisementWatcherStoppedEventArgs args)
     {
-        if (!IsScanning) return;
-        IsScanning = false;
+        lock (_watcherLock)
+        {
+            if (!IsScanning) return;
+            IsScanning = false;
+            _watcher = null;
+        }
+
+        if (Volatile.Read(ref _disposed) != 0) return;
         StatusMessage?.Invoke(this, $"Windows BLE scanner stopped ({args.Error}).");
         ScanStoppedUnexpectedly?.Invoke(this, EventArgs.Empty);
     }
 
     public async ValueTask DisposeAsync()
     {
-        await StopScanningAsync();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        await StopScanningAsync().ConfigureAwait(false);
     }
 
     private sealed class WindowsGattSession : IBleGattSession
@@ -91,7 +139,7 @@ public sealed class WindowsBleBackend : IBlePlatformBackend
         private BluetoothLEDevice? _device;
         private GattDeviceService? _service;
         private GattCharacteristic? _characteristic;
-        private bool _disposed;
+        private int _disposed;
 
         public string DeviceId { get; }
         public string DeviceName { get; }
@@ -105,11 +153,14 @@ public sealed class WindowsBleBackend : IBlePlatformBackend
             DeviceName = deviceName;
         }
 
-        public async Task<bool> OpenAsync(ulong address, Action<string> reportStatus)
+        private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+        public async Task<bool> OpenAsync(ulong address, Action<string> reportStatus, CancellationToken ct)
         {
             try
             {
-                _device = await BluetoothLEDevice.FromBluetoothAddressAsync(address);
+                ct.ThrowIfCancellationRequested();
+                _device = await BluetoothLEDevice.FromBluetoothAddressAsync(address).AsTask(ct).ConfigureAwait(false);
                 if (_device == null)
                 {
                     reportStatus($"Could not open {DeviceName}. Try pairing in Windows Bluetooth settings.");
@@ -118,17 +169,26 @@ public sealed class WindowsBleBackend : IBlePlatformBackend
 
                 _device.ConnectionStatusChanged += OnConnectionStatusChanged;
 
-                var svcRes = await _device.GetGattServicesForUuidAsync(
-                    BleHrPacketParser.HeartRateServiceUuid, BluetoothCacheMode.Uncached);
+                var svcRes = await _device
+                    .GetGattServicesForUuidAsync(BleHrPacketParser.HeartRateServiceUuid, BluetoothCacheMode.Uncached)
+                    .AsTask(ct)
+                    .ConfigureAwait(false);
+
                 if (svcRes.Status != GattCommunicationStatus.Success || svcRes.Services.Count == 0)
                 {
+                    DisposeServices(svcRes.Services, keepIndex: -1);
                     reportStatus($"Heart Rate Service (0x180D) not found on {DeviceName}. Enable HR Data Broadcast on watch.");
                     return false;
                 }
-                _service = svcRes.Services[0];
 
-                var chRes = await _service.GetCharacteristicsForUuidAsync(
-                    BleHrPacketParser.HeartRateMeasurementUuid, BluetoothCacheMode.Uncached);
+                _service = svcRes.Services[0];
+                DisposeServices(svcRes.Services, keepIndex: 0);
+
+                var chRes = await _service
+                    .GetCharacteristicsForUuidAsync(BleHrPacketParser.HeartRateMeasurementUuid, BluetoothCacheMode.Uncached)
+                    .AsTask(ct)
+                    .ConfigureAwait(false);
+
                 if (chRes.Status != GattCommunicationStatus.Success || chRes.Characteristics.Count == 0)
                 {
                     reportStatus($"Heart Rate Measurement (0x2A37) not found on {DeviceName}.");
@@ -136,16 +196,26 @@ public sealed class WindowsBleBackend : IBlePlatformBackend
                 }
                 _characteristic = chRes.Characteristics[0];
 
-                var cccd = await _characteristic.WriteClientCharacteristicConfigurationDescriptorAsync(
-                    GattClientCharacteristicConfigurationDescriptorValue.Notify);
+                var cccd = await _characteristic
+                    .WriteClientCharacteristicConfigurationDescriptorAsync(GattClientCharacteristicConfigurationDescriptorValue.Notify)
+                    .AsTask(ct)
+                    .ConfigureAwait(false);
+
                 if (cccd != GattCommunicationStatus.Success)
                 {
                     reportStatus($"Failed to enable GATT notifications on {DeviceName}. Re-enable HR Data Broadcast.");
                     return false;
                 }
 
+                if (IsDisposed || ct.IsCancellationRequested)
+                    return false;
+
                 _characteristic.ValueChanged += OnValueChanged;
                 return true;
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
             }
             catch (Exception ex)
             {
@@ -154,14 +224,25 @@ public sealed class WindowsBleBackend : IBlePlatformBackend
             }
         }
 
+        private static void DisposeServices(IReadOnlyList<GattDeviceService>? services, int keepIndex)
+        {
+            if (services == null) return;
+            for (int i = 0; i < services.Count; i++)
+            {
+                if (i == keepIndex) continue;
+                try { services[i].Dispose(); } catch { }
+            }
+        }
+
         private void OnConnectionStatusChanged(BluetoothLEDevice sender, object args)
         {
-            if (_disposed || sender.ConnectionStatus != BluetoothConnectionStatus.Disconnected) return;
+            if (IsDisposed || sender.ConnectionStatus != BluetoothConnectionStatus.Disconnected) return;
             DisconnectedUnexpectedly?.Invoke(this, EventArgs.Empty);
         }
 
         private void OnValueChanged(GattCharacteristic sender, GattValueChangedEventArgs args)
         {
+            if (IsDisposed) return;
             byte[] data = args.CharacteristicValue.ToArray();
             if (BleHrPacketParser.TryParseBpm(data, out int bpm))
                 BpmReceived?.Invoke(this, bpm);
@@ -169,29 +250,34 @@ public sealed class WindowsBleBackend : IBlePlatformBackend
 
         public async ValueTask DisposeAsync()
         {
-            _disposed = true;
-            if (_characteristic != null)
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
+
+            var ch = Interlocked.Exchange(ref _characteristic, null);
+            if (ch != null)
             {
-                var ch = _characteristic;
-                _characteristic = null;
                 try
                 {
                     ch.ValueChanged -= OnValueChanged;
+                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(2));
                     await ch.WriteClientCharacteristicConfigurationDescriptorAsync(
-                        GattClientCharacteristicConfigurationDescriptorValue.None);
+                        GattClientCharacteristicConfigurationDescriptorValue.None).AsTask(cts.Token).ConfigureAwait(false);
                 }
                 catch { }
             }
 
-            _service?.Dispose();
-            _service = null;
+            var svc = Interlocked.Exchange(ref _service, null);
+            try { svc?.Dispose(); } catch { }
 
-            if (_device != null)
+            var dev = Interlocked.Exchange(ref _device, null);
+            if (dev != null)
             {
-                var d = _device;
-                _device = null;
-                d.ConnectionStatusChanged -= OnConnectionStatusChanged;
-                d.Dispose();
+                try
+                {
+                    dev.ConnectionStatusChanged -= OnConnectionStatusChanged;
+                    dev.Dispose();
+                }
+                catch { }
             }
         }
     }

@@ -28,7 +28,7 @@ public sealed class MacCoreBluetoothBackend : IBlePlatformBackend
     private static IntPtr s_selInitWithUuidString;
     private static IntPtr s_selName, s_selSetDelegate, s_selDiscoverServices, s_selServices;
     private static IntPtr s_selDiscoverCharacteristics, s_selCharacteristics, s_selUuid;
-    private static IntPtr s_selSetNotifyValue, s_selValue;
+    private static IntPtr s_selSetNotifyValue, s_selValue, s_selLocalizedDescription;
 
     // Cached Objective-C classes
     private static IntPtr s_clsNSObject, s_clsNSString, s_clsNSArray, s_clsNSDictionary, s_clsNSNumber, s_clsNSUUID;
@@ -43,6 +43,7 @@ public sealed class MacCoreBluetoothBackend : IBlePlatformBackend
     private IntPtr _centralManager;
     private volatile int _adapterState; // 5 == CBManagerStatePoweredOn
     private bool _wantScanning;
+    private int _disposed;
 
     public string PlatformName => "macOS CoreBluetooth";
     public bool IsScanning { get; private set; }
@@ -50,6 +51,8 @@ public sealed class MacCoreBluetoothBackend : IBlePlatformBackend
     public event EventHandler<BleAdvertisementPacket>? AdvertisementReceived;
     public event EventHandler<string>? StatusMessage;
     public event EventHandler? ScanStoppedUnexpectedly;
+
+    private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
     private sealed class PendingConnect(string id, string name)
     {
@@ -75,11 +78,13 @@ public sealed class MacCoreBluetoothBackend : IBlePlatformBackend
 
     public async Task StartScanningAsync()
     {
-        if (IsScanning) return;
+        if (IsScanning || IsDisposed) return;
         _wantScanning = true;
 
-        for (int i = 0; i < 20 && _adapterState == 0; i++)
-            await Task.Delay(100);
+        for (int i = 0; i < 20 && _adapterState == 0 && !IsDisposed; i++)
+            await Task.Delay(100).ConfigureAwait(false);
+
+        if (IsDisposed) return;
 
         if (_adapterState != 5)
         {
@@ -87,6 +92,7 @@ public sealed class MacCoreBluetoothBackend : IBlePlatformBackend
             if (_adapterState is 2 or 3 or 4)
             {
                 _wantScanning = false;
+                ScanStoppedUnexpectedly?.Invoke(this, EventArgs.Empty);
                 return;
             }
         }
@@ -97,7 +103,7 @@ public sealed class MacCoreBluetoothBackend : IBlePlatformBackend
 
     private unsafe void StartNativeScan()
     {
-        if (_centralManager == IntPtr.Zero) return;
+        if (_centralManager == IntPtr.Zero || IsDisposed) return;
 
         // Options: @{ CBCentralManagerScanOptionAllowDuplicatesKey : @YES }
         IntPtr keyAllowDup = CreateNSString("kCBScanOptionAllowDuplicates");
@@ -122,19 +128,36 @@ public sealed class MacCoreBluetoothBackend : IBlePlatformBackend
 
     public async Task<IBleGattSession?> ConnectAsync(string deviceId, string deviceName, CancellationToken ct = default)
     {
+        if (IsDisposed || ct.IsCancellationRequested || _centralManager == IntPtr.Zero)
+            return null;
+
         string normId = NormalizeId(deviceId);
         if (!_peripherals.TryGetValue(normId, out IntPtr peripheral) || peripheral == IntPtr.Zero)
         {
-            peripheral = TryRetrievePeripheralByUuid(normId);
-            if (peripheral == IntPtr.Zero)
+            IntPtr retrieved = TryRetrievePeripheralByUuid(normId);
+            if (retrieved == IntPtr.Zero)
             {
                 StatusMessage?.Invoke(this, $"Device {deviceName} not in cache — scan first to discover it.");
                 return null;
             }
-            _peripherals[normId] = peripheral;
+
+            // TryRetrievePeripheralByUuid returns a retained CBPeripheral.
+            // If another thread cached this peripheral concurrently, release our duplicate retain.
+            if (!_peripherals.TryAdd(normId, retrieved))
+            {
+                Send0Void(retrieved, s_selRelease);
+                if (!_peripherals.TryGetValue(normId, out peripheral) || peripheral == IntPtr.Zero)
+                    return null;
+            }
+            else
+            {
+                peripheral = retrieved;
+            }
         }
 
         var pending = new PendingConnect(normId, deviceName);
+        if (_pendingConnects.TryGetValue(normId, out var prior))
+            prior.Tcs.TrySetResult(null);
         _pendingConnects[normId] = pending;
 
         Send1Void(peripheral, s_selSetDelegate, _delegateInstance);
@@ -144,32 +167,41 @@ public sealed class MacCoreBluetoothBackend : IBlePlatformBackend
         timeoutCts.CancelAfter(TimeSpan.FromSeconds(15));
         try
         {
-            return await pending.Tcs.Task.WaitAsync(timeoutCts.Token);
+            return await pending.Tcs.Task.WaitAsync(timeoutCts.Token).ConfigureAwait(false);
         }
         catch (OperationCanceledException)
         {
-            _pendingConnects.TryRemove(normId, out _);
-            Send1Void(_centralManager, s_selCancelPeripheralConnection, peripheral);
-            StatusMessage?.Invoke(this, $"Timed out connecting to {deviceName}. Ensure HR Data Broadcast is ON.");
+            _pendingConnects.TryRemove(new KeyValuePair<string, PendingConnect>(normId, pending));
+            if (_centralManager != IntPtr.Zero && peripheral != IntPtr.Zero)
+                Send1Void(_centralManager, s_selCancelPeripheralConnection, peripheral);
+            if (!ct.IsCancellationRequested && !IsDisposed)
+                StatusMessage?.Invoke(this, $"Timed out connecting to {deviceName}. Ensure HR Data Broadcast is ON.");
             return null;
         }
     }
 
     private IntPtr TryRetrievePeripheralByUuid(string normId)
     {
-        if (normId.Length != 32) return IntPtr.Zero;
+        if (normId.Length != 32 || _centralManager == IntPtr.Zero) return IntPtr.Zero;
         string dashed = $"{normId[..8]}-{normId[8..12]}-{normId[12..16]}-{normId[16..20]}-{normId[20..]}";
         IntPtr nsStr = CreateNSString(dashed);
         IntPtr nsUuid = Send1(Send0(s_clsNSUUID, s_selAlloc), s_selInitWithUuidString, nsStr);
         if (nsUuid == IntPtr.Zero) return IntPtr.Zero;
 
-        IntPtr arr = Send1(s_clsNSArray, s_selArrayWithObject, nsUuid);
-        IntPtr found = Send1(_centralManager, s_selRetrievePeripherals, arr);
-        if (found == IntPtr.Zero || Send0UInt(found, s_selCount) == 0) return IntPtr.Zero;
+        try
+        {
+            IntPtr arr = Send1(s_clsNSArray, s_selArrayWithObject, nsUuid);
+            IntPtr found = Send1(_centralManager, s_selRetrievePeripherals, arr);
+            if (found == IntPtr.Zero || Send0UInt(found, s_selCount) == 0) return IntPtr.Zero;
 
-        IntPtr p = Send1UInt(found, s_selObjectAtIndex, 0);
-        if (p != IntPtr.Zero) Send0(p, s_selRetain);
-        return p;
+            IntPtr p = Send1UInt(found, s_selObjectAtIndex, 0);
+            if (p != IntPtr.Zero) Send0(p, s_selRetain);
+            return p;
+        }
+        finally
+        {
+            Send0Void(nsUuid, s_selRelease);
+        }
     }
 
     private static string DescribeAdapterState(int state) => state switch
@@ -180,13 +212,19 @@ public sealed class MacCoreBluetoothBackend : IBlePlatformBackend
         _ => "Initializing macOS CoreBluetooth…"
     };
 
+    private static string? DescribeNSError(IntPtr error)
+    {
+        if (error == IntPtr.Zero) return null;
+        return ReadNSString(Send0(error, s_selLocalizedDescription));
+    }
+
     // ── Objective-C Unmanaged Delegate Callbacks ──────────────────────────
 
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static void OnCentralDidUpdateState(IntPtr self, IntPtr cmd, IntPtr central)
     {
         var inst = s_active;
-        if (inst == null) return;
+        if (inst == null || inst.IsDisposed) return;
         int state = (int)Send0NInt(central, s_selState);
         inst._adapterState = state;
 
@@ -208,15 +246,15 @@ public sealed class MacCoreBluetoothBackend : IBlePlatformBackend
     private static void OnDidDiscoverPeripheral(IntPtr self, IntPtr cmd, IntPtr central, IntPtr peripheral, IntPtr advData, IntPtr rssiNum)
     {
         var inst = s_active;
-        if (inst == null || peripheral == IntPtr.Zero) return;
+        if (inst == null || inst.IsDisposed || peripheral == IntPtr.Zero) return;
 
         string id = GetPeripheralId(peripheral);
         if (string.IsNullOrEmpty(id)) return;
 
-        if (!inst._peripherals.ContainsKey(id))
+        // Retain strictly once when inserting into _peripherals (atomic TryAdd prevents double-retain).
+        if (inst._peripherals.TryAdd(id, peripheral))
         {
             Send0(peripheral, s_selRetain);
-            inst._peripherals[id] = peripheral;
         }
 
         string? name = ReadNSString(Send0(peripheral, s_selName));
@@ -258,6 +296,9 @@ public sealed class MacCoreBluetoothBackend : IBlePlatformBackend
     [UnmanagedCallersOnly(CallConvs = [typeof(CallConvCdecl)])]
     private static void OnDidConnectPeripheral(IntPtr self, IntPtr cmd, IntPtr central, IntPtr peripheral)
     {
+        var inst = s_active;
+        if (inst == null || inst.IsDisposed || peripheral == IntPtr.Zero) return;
+
         IntPtr hrUuid = Send1(s_clsCBUUID, s_selUuidWithString, CreateNSString("180D"));
         IntPtr servicesArr = Send1(s_clsNSArray, s_selArrayWithObject, hrUuid);
         Send1Void(peripheral, s_selDiscoverServices, servicesArr);
@@ -267,11 +308,16 @@ public sealed class MacCoreBluetoothBackend : IBlePlatformBackend
     private static void OnDidFailToConnect(IntPtr self, IntPtr cmd, IntPtr central, IntPtr peripheral, IntPtr error)
     {
         var inst = s_active;
-        if (inst == null) return;
+        if (inst == null || inst.IsDisposed) return;
         string id = GetPeripheralId(peripheral);
         if (inst._pendingConnects.TryRemove(id, out var pending))
         {
-            inst.StatusMessage?.Invoke(inst, $"macOS failed to connect to {pending.DeviceName}.");
+            string? errDesc = DescribeNSError(error);
+            inst.StatusMessage?.Invoke(
+                inst,
+                string.IsNullOrWhiteSpace(errDesc)
+                    ? $"macOS failed to connect to {pending.DeviceName}."
+                    : $"macOS failed to connect to {pending.DeviceName}: {errDesc}");
             pending.Tcs.TrySetResult(null);
         }
     }
@@ -280,7 +326,7 @@ public sealed class MacCoreBluetoothBackend : IBlePlatformBackend
     private static void OnDidDisconnectPeripheral(IntPtr self, IntPtr cmd, IntPtr central, IntPtr peripheral, IntPtr error)
     {
         var inst = s_active;
-        if (inst == null) return;
+        if (inst == null || inst.IsDisposed) return;
         string id = GetPeripheralId(peripheral);
 
         if (inst._pendingConnects.TryRemove(id, out var pending))
@@ -294,8 +340,21 @@ public sealed class MacCoreBluetoothBackend : IBlePlatformBackend
     private static void OnDidDiscoverServices(IntPtr self, IntPtr cmd, IntPtr peripheral, IntPtr error)
     {
         var inst = s_active;
-        if (inst == null) return;
+        if (inst == null || inst.IsDisposed) return;
         string id = GetPeripheralId(peripheral);
+
+        if (error != IntPtr.Zero)
+        {
+            if (inst._pendingConnects.TryRemove(id, out var errored))
+            {
+                string? errDesc = DescribeNSError(error);
+                inst.StatusMessage?.Invoke(inst, $"Service discovery failed on {errored.DeviceName}: {errDesc ?? "unknown CoreBluetooth error"}.");
+                if (inst._centralManager != IntPtr.Zero)
+                    Send1Void(inst._centralManager, s_selCancelPeripheralConnection, peripheral);
+                errored.Tcs.TrySetResult(null);
+            }
+            return;
+        }
 
         IntPtr services = Send0(peripheral, s_selServices);
         nuint count = services != IntPtr.Zero ? Send0UInt(services, s_selCount) : 0;
@@ -316,7 +375,8 @@ public sealed class MacCoreBluetoothBackend : IBlePlatformBackend
         if (inst._pendingConnects.TryRemove(id, out var pending))
         {
             inst.StatusMessage?.Invoke(inst, $"Heart Rate Service (0x180D) not found on {pending.DeviceName}. Enable HR Data Broadcast.");
-            Send1Void(inst._centralManager, s_selCancelPeripheralConnection, peripheral);
+            if (inst._centralManager != IntPtr.Zero)
+                Send1Void(inst._centralManager, s_selCancelPeripheralConnection, peripheral);
             pending.Tcs.TrySetResult(null);
         }
     }
@@ -325,8 +385,21 @@ public sealed class MacCoreBluetoothBackend : IBlePlatformBackend
     private static void OnDidDiscoverCharacteristics(IntPtr self, IntPtr cmd, IntPtr peripheral, IntPtr service, IntPtr error)
     {
         var inst = s_active;
-        if (inst == null) return;
+        if (inst == null || inst.IsDisposed) return;
         string id = GetPeripheralId(peripheral);
+
+        if (error != IntPtr.Zero)
+        {
+            if (inst._pendingConnects.TryRemove(id, out var errored))
+            {
+                string? errDesc = DescribeNSError(error);
+                inst.StatusMessage?.Invoke(inst, $"Characteristic discovery failed on {errored.DeviceName}: {errDesc ?? "unknown CoreBluetooth error"}.");
+                if (inst._centralManager != IntPtr.Zero)
+                    Send1Void(inst._centralManager, s_selCancelPeripheralConnection, peripheral);
+                errored.Tcs.TrySetResult(null);
+            }
+            return;
+        }
 
         IntPtr chars = Send0(service, s_selCharacteristics);
         nuint count = chars != IntPtr.Zero ? Send0UInt(chars, s_selCount) : 0;
@@ -351,7 +424,8 @@ public sealed class MacCoreBluetoothBackend : IBlePlatformBackend
         if (inst._pendingConnects.TryRemove(id, out var failed))
         {
             inst.StatusMessage?.Invoke(inst, $"Heart Rate Measurement (0x2A37) not found on {failed.DeviceName}.");
-            Send1Void(inst._centralManager, s_selCancelPeripheralConnection, peripheral);
+            if (inst._centralManager != IntPtr.Zero)
+                Send1Void(inst._centralManager, s_selCancelPeripheralConnection, peripheral);
             failed.Tcs.TrySetResult(null);
         }
     }
@@ -360,7 +434,7 @@ public sealed class MacCoreBluetoothBackend : IBlePlatformBackend
     private static unsafe void OnDidUpdateValue(IntPtr self, IntPtr cmd, IntPtr peripheral, IntPtr characteristic, IntPtr error)
     {
         var inst = s_active;
-        if (inst == null || error != IntPtr.Zero) return;
+        if (inst == null || inst.IsDisposed || error != IntPtr.Zero) return;
 
         string id = GetPeripheralId(peripheral);
         if (!inst._sessions.TryGetValue(id, out var session)) return;
@@ -384,26 +458,29 @@ public sealed class MacCoreBluetoothBackend : IBlePlatformBackend
         IntPtr peripheral,
         IntPtr characteristic) : IBleGattSession
     {
-        private bool _disposed;
+        private int _disposed;
         public string DeviceId { get; } = deviceId;
         public string DeviceName { get; } = deviceName;
         public event EventHandler<int>? BpmReceived;
         public event EventHandler? DisconnectedUnexpectedly;
 
+        private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
         public void RaiseBpm(int bpm)
         {
-            if (!_disposed) BpmReceived?.Invoke(this, bpm);
+            if (!IsDisposed) BpmReceived?.Invoke(this, bpm);
         }
 
         public void NotifyUnexpectedDisconnect()
         {
-            if (!_disposed) DisconnectedUnexpectedly?.Invoke(this, EventArgs.Empty);
+            if (!IsDisposed) DisconnectedUnexpectedly?.Invoke(this, EventArgs.Empty);
         }
 
         public ValueTask DisposeAsync()
         {
-            if (_disposed) return ValueTask.CompletedTask;
-            _disposed = true;
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return ValueTask.CompletedTask;
+
             owner._sessions.TryRemove(DeviceId, out _);
             try
             {
@@ -421,9 +498,22 @@ public sealed class MacCoreBluetoothBackend : IBlePlatformBackend
 
     public async ValueTask DisposeAsync()
     {
-        await StopScanningAsync();
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        if (s_active == this) s_active = null;
+
+        await StopScanningAsync().ConfigureAwait(false);
+
+        // Complete all pending connection attempts so no caller hangs on disposal.
+        foreach (var kv in _pendingConnects.ToArray())
+        {
+            if (_pendingConnects.TryRemove(kv.Key, out var pending))
+                pending.Tcs.TrySetResult(null);
+        }
+
         foreach (var s in _sessions.Values.ToArray())
-            await s.DisposeAsync();
+            await s.DisposeAsync().ConfigureAwait(false);
         _sessions.Clear();
 
         foreach (var p in _peripherals.Values)
@@ -442,7 +532,11 @@ public sealed class MacCoreBluetoothBackend : IBlePlatformBackend
             Send0Void(_delegateInstance, s_selRelease);
             _delegateInstance = IntPtr.Zero;
         }
-        if (s_active == this) s_active = null;
+        if (_dispatchQueue != IntPtr.Zero)
+        {
+            dispatch_release(_dispatchQueue);
+            _dispatchQueue = IntPtr.Zero;
+        }
     }
 
     // ── Objective-C Runtime Plumbing ──────────────────────────────────────
@@ -466,41 +560,42 @@ public sealed class MacCoreBluetoothBackend : IBlePlatformBackend
         s_clsCBCentralManager = GetClass("CBCentralManager");
         s_clsCBUUID           = GetClass("CBUUID");
 
-        s_selAlloc                   = Sel("alloc");
-        s_selInit                    = Sel("init");
-        s_selRetain                  = Sel("retain");
-        s_selRelease                 = Sel("release");
-        s_selUtf8String              = Sel("UTF8String");
-        s_selStringWithUtf8          = Sel("stringWithUTF8String:");
-        s_selUuidWithString          = Sel("UUIDWithString:");
-        s_selUuidString              = Sel("UUIDString");
-        s_selIdentifier              = Sel("identifier");
-        s_selInitWithUuidString      = Sel("initWithUUIDString:");
-        s_selArrayWithObject         = Sel("arrayWithObject:");
-        s_selCount                   = Sel("count");
-        s_selObjectAtIndex           = Sel("objectAtIndex:");
-        s_selDictWithObjsForKeysCount = Sel("dictionaryWithObjects:forKeys:count:");
-        s_selObjectForKey            = Sel("objectForKey:");
-        s_selNumberWithBool          = Sel("numberWithBool:");
-        s_selIntValue                = Sel("intValue");
-        s_selBytes                   = Sel("bytes");
-        s_selLength                  = Sel("length");
-        s_selInitWithDelegateQueue   = Sel("initWithDelegate:queue:");
-        s_selState                   = Sel("state");
-        s_selScanForPeripherals      = Sel("scanForPeripheralsWithServices:options:");
-        s_selStopScan                = Sel("stopScan");
-        s_selConnectPeripheral       = Sel("connectPeripheral:options:");
+        s_selAlloc                      = Sel("alloc");
+        s_selInit                       = Sel("init");
+        s_selRetain                     = Sel("retain");
+        s_selRelease                    = Sel("release");
+        s_selUtf8String                 = Sel("UTF8String");
+        s_selStringWithUtf8             = Sel("stringWithUTF8String:");
+        s_selUuidWithString             = Sel("UUIDWithString:");
+        s_selUuidString                 = Sel("UUIDString");
+        s_selIdentifier                 = Sel("identifier");
+        s_selInitWithUuidString         = Sel("initWithUUIDString:");
+        s_selArrayWithObject            = Sel("arrayWithObject:");
+        s_selCount                      = Sel("count");
+        s_selObjectAtIndex              = Sel("objectAtIndex:");
+        s_selDictWithObjsForKeysCount   = Sel("dictionaryWithObjects:forKeys:count:");
+        s_selObjectForKey               = Sel("objectForKey:");
+        s_selNumberWithBool             = Sel("numberWithBool:");
+        s_selIntValue                   = Sel("intValue");
+        s_selBytes                      = Sel("bytes");
+        s_selLength                     = Sel("length");
+        s_selInitWithDelegateQueue      = Sel("initWithDelegate:queue:");
+        s_selState                      = Sel("state");
+        s_selScanForPeripherals         = Sel("scanForPeripheralsWithServices:options:");
+        s_selStopScan                   = Sel("stopScan");
+        s_selConnectPeripheral          = Sel("connectPeripheral:options:");
         s_selCancelPeripheralConnection = Sel("cancelPeripheralConnection:");
-        s_selRetrievePeripherals     = Sel("retrievePeripheralsWithIdentifiers:");
-        s_selName                    = Sel("name");
-        s_selSetDelegate             = Sel("setDelegate:");
-        s_selDiscoverServices        = Sel("discoverServices:");
-        s_selServices                = Sel("services");
-        s_selDiscoverCharacteristics = Sel("discoverCharacteristics:forService:");
-        s_selCharacteristics         = Sel("characteristics");
-        s_selUuid                    = Sel("UUID");
-        s_selSetNotifyValue          = Sel("setNotifyValue:forCharacteristic:");
-        s_selValue                   = Sel("value");
+        s_selRetrievePeripherals        = Sel("retrievePeripheralsWithIdentifiers:");
+        s_selName                       = Sel("name");
+        s_selSetDelegate                = Sel("setDelegate:");
+        s_selDiscoverServices           = Sel("discoverServices:");
+        s_selServices                   = Sel("services");
+        s_selDiscoverCharacteristics    = Sel("discoverCharacteristics:forService:");
+        s_selCharacteristics            = Sel("characteristics");
+        s_selUuid                       = Sel("UUID");
+        s_selSetNotifyValue             = Sel("setNotifyValue:forCharacteristic:");
+        s_selValue                      = Sel("value");
+        s_selLocalizedDescription       = Sel("localizedDescription");
 
         IntPtr cls = AllocClassPair(s_clsNSObject, "HuaweiHrBleDelegate", 0);
         AddMethod(cls, Sel("centralManagerDidUpdateState:"), (IntPtr)(delegate* unmanaged[Cdecl]<IntPtr, IntPtr, IntPtr, void>)&OnCentralDidUpdateState, "v@:@");
@@ -597,4 +692,5 @@ public sealed class MacCoreBluetoothBackend : IBlePlatformBackend
     [DllImport("/usr/lib/libobjc.A.dylib")] private static extern unsafe byte class_addMethod(IntPtr cls, IntPtr name, IntPtr imp, byte* types);
     [DllImport("/usr/lib/libobjc.A.dylib")] private static extern void objc_registerClassPair(IntPtr cls);
     [DllImport("/usr/lib/system/libdispatch.dylib")] private static extern unsafe IntPtr dispatch_queue_create(byte* label, IntPtr attr);
+    [DllImport("/usr/lib/system/libdispatch.dylib")] private static extern void dispatch_release(IntPtr obj);
 }

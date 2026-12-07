@@ -1,22 +1,50 @@
+using System.Collections.Concurrent;
 using HuaweiHROverlay.Core.Platforms;
 
 namespace HuaweiHROverlay.Core;
 
 public sealed record BleDeviceSessionInfo(string DeviceId, string DeviceName);
-public sealed record SessionReconnectStateEventArgs(string DeviceId, string DeviceName, bool IsReconnecting);
+public sealed record SessionReconnectStateEventArgs(
+    string DeviceId,
+    string DeviceName,
+    bool IsReconnecting,
+    int Attempt = 0,
+    TimeSpan? NextRetryDelay = null);
 
 /// <summary>
 /// Cross-platform Bluetooth LE Heart Rate coordinator.
 /// Automatically selects Windows WinRT, Linux BlueZ (D-Bus), or macOS CoreBluetooth at runtime,
-/// manages multiple concurrent watch sessions, and handles automatic signal-drop reconnection.
+/// manages multiple concurrent watch sessions with per-device synchronization, and handles
+/// automatic signal-drop reconnection using exponential backoff with jitter.
 /// </summary>
 public sealed class BleHeartRateService : IAsyncDisposable
 {
+    private sealed class DeviceSlot
+    {
+        public readonly object Sync = new();
+        public long Generation;
+        public string DeviceName = string.Empty;
+        public IBleGattSession? Session;
+        public Task<bool>? InFlightConnect;
+        public CancellationTokenSource? ConnectCts;
+        public CancellationTokenSource? ReconnectCts;
+        public Task? ReconnectWorker;
+        public bool ManuallyDisconnected;
+
+        public bool IsActiveUnsafe => Session != null || ReconnectCts != null || ReconnectWorker != null;
+    }
+
     private readonly IBlePlatformBackend _backend;
-    private readonly Dictionary<string, IBleGattSession> _sessions = new(StringComparer.OrdinalIgnoreCase);
-    private readonly Dictionary<string, (string Name, CancellationTokenSource Cts)> _reconnecting = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ReconnectBackoffPolicy _backoffPolicy;
+    private readonly Func<TimeSpan, CancellationToken, Task> _delayAsync;
+    private readonly ConcurrentDictionary<string, DeviceSlot> _slots = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, (string Name, bool HasHr, string? DisplayAddr)> _adCache = new(StringComparer.OrdinalIgnoreCase);
     private readonly object _adLock = new();
+    private readonly SemaphoreSlim _scanGate = new(1, 1);
+    private readonly CancellationTokenSource _serviceCts = new();
+    private readonly ConcurrentDictionary<int, Task> _backgroundTasks = new();
+    private int _nextBgTaskId;
+    private int _disposed;
 
     public event EventHandler<HeartRateReading>? HeartRateChanged;
     public event EventHandler<BleDeviceInfo>? DeviceDiscovered;
@@ -29,17 +57,47 @@ public sealed class BleHeartRateService : IAsyncDisposable
     public string PlatformBackendName => _backend.PlatformName;
     public bool IsScanning => _backend.IsScanning;
     public bool AutoReconnect { get; set; } = true;
-    public int SessionCount => _sessions.Count + _reconnecting.Count;
 
-    public bool IsConnectedOrReconnecting(string deviceId) =>
-        _sessions.ContainsKey(deviceId) || _reconnecting.ContainsKey(deviceId);
+    public int SessionCount
+    {
+        get
+        {
+            int count = 0;
+            foreach (var slot in _slots.Values)
+            {
+                lock (slot.Sync)
+                {
+                    if (slot.IsActiveUnsafe) count++;
+                }
+            }
+            return count;
+        }
+    }
 
-    public BleHeartRateService(IBlePlatformBackend? customBackend = null)
+    public bool IsConnectedOrReconnecting(string deviceId)
+    {
+        string key = NormalizeKey(deviceId);
+        if (string.IsNullOrEmpty(key) || !_slots.TryGetValue(key, out var slot))
+            return false;
+
+        lock (slot.Sync)
+        {
+            return slot.IsActiveUnsafe;
+        }
+    }
+
+    public BleHeartRateService(
+        IBlePlatformBackend? customBackend = null,
+        ReconnectBackoffPolicy? backoffPolicy = null,
+        Func<TimeSpan, CancellationToken, Task>? delayAsync = null)
     {
         _backend = customBackend ?? CreateDefaultBackend();
+        _backoffPolicy = backoffPolicy ?? ReconnectBackoffPolicy.Default;
+        _delayAsync = delayAsync ?? ((delay, ct) => Task.Delay(delay, ct));
+
         _backend.AdvertisementReceived += OnBackendAdvertisement;
-        _backend.StatusMessage += (_, msg) => StatusChanged?.Invoke(this, msg);
-        _backend.ScanStoppedUnexpectedly += (_, _) => ScanningStoppedUnexpectedly?.Invoke(this, EventArgs.Empty);
+        _backend.StatusMessage += OnBackendStatusMessage;
+        _backend.ScanStoppedUnexpectedly += OnBackendScanStoppedUnexpectedly;
     }
 
     private static IBlePlatformBackend CreateDefaultBackend()
@@ -55,72 +113,281 @@ public sealed class BleHeartRateService : IAsyncDisposable
 #endif
     }
 
+    private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
+    private static string NormalizeKey(string deviceId) =>
+        string.IsNullOrWhiteSpace(deviceId) ? string.Empty : deviceId.Trim().ToUpperInvariant();
+
     public async Task StartScanningAsync()
     {
-        if (IsScanning) return;
-        lock (_adLock) _adCache.Clear();
-        StatusChanged?.Invoke(this, $"Scanning via {_backend.PlatformName}… (ensure HR Data Broadcast is ON)");
-        await _backend.StartScanningAsync();
+        if (IsDisposed) return;
+
+        await _scanGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (IsDisposed || _backend.IsScanning) return;
+            lock (_adLock) _adCache.Clear();
+            RaiseStatus($"Scanning via {_backend.PlatformName}… (ensure HR Data Broadcast is ON)");
+            await _backend.StartScanningAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            _scanGate.Release();
+        }
     }
 
     public async Task StopScanningAsync()
     {
-        if (!IsScanning) return;
-        await _backend.StopScanningAsync();
-        StatusChanged?.Invoke(this, "Scan stopped.");
+        await _scanGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            if (!_backend.IsScanning) return;
+            await _backend.StopScanningAsync().ConfigureAwait(false);
+            if (!IsDisposed)
+                RaiseStatus("Scan stopped.");
+        }
+        finally
+        {
+            _scanGate.Release();
+        }
     }
 
-    public async Task<bool> ConnectAsync(string deviceId, string deviceName)
+    public async Task<bool> ConnectAsync(string deviceId, string deviceName, CancellationToken ct = default)
     {
-        string key = deviceId.Trim().ToUpperInvariant();
-        if (_sessions.ContainsKey(key))
+        if (IsDisposed) return false;
+
+        string key = NormalizeKey(deviceId);
+        if (string.IsNullOrEmpty(key)) return false;
+
+        string displayName = string.IsNullOrWhiteSpace(deviceName) ? key : deviceName.Trim();
+        var slot = _slots.GetOrAdd(key, _ => new DeviceSlot());
+
+        Task<bool>? existingConnect = null;
+        CancellationTokenSource? priorReconnectCts = null;
+        Task? priorReconnectWorker = null;
+        CancellationTokenSource? connectCts = null;
+        TaskCompletionSource<bool>? connectTcs = null;
+        long myGen = 0;
+
+        bool alreadyConnected = false;
+
+        lock (slot.Sync)
         {
-            StatusChanged?.Invoke(this, $"Already connected to {deviceName}.");
+            if (IsDisposed) return false;
+
+            if (slot.Session != null)
+            {
+                alreadyConnected = true;
+            }
+            else if (slot.InFlightConnect != null)
+            {
+                existingConnect = slot.InFlightConnect;
+            }
+            else
+            {
+                priorReconnectCts = slot.ReconnectCts;
+                priorReconnectWorker = slot.ReconnectWorker;
+                slot.ReconnectCts = null;
+                slot.ReconnectWorker = null;
+
+                slot.ManuallyDisconnected = false;
+                slot.DeviceName = displayName;
+                myGen = ++slot.Generation;
+
+                connectCts = CancellationTokenSource.CreateLinkedTokenSource(_serviceCts.Token, ct);
+                connectTcs = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+                slot.ConnectCts = connectCts;
+                slot.InFlightConnect = connectTcs.Task;
+            }
+        }
+
+        if (alreadyConnected)
+        {
+            RaiseStatus($"Already connected to {displayName}.");
             return true;
         }
 
-        CancelReconnectLoop(key);
-        StatusChanged?.Invoke(this, $"Connecting to {deviceName}…");
+        if (existingConnect != null)
+        {
+            return ct.CanBeCanceled
+                ? await existingConnect.WaitAsync(ct).ConfigureAwait(false)
+                : await existingConnect.ConfigureAwait(false);
+        }
 
-        var session = await _backend.ConnectAsync(key, deviceName);
-        if (session == null) return false;
+        try
+        {
+            // Cancel and wait for any superseded reconnect worker outside the lock.
+            if (priorReconnectCts != null)
+            {
+                try { priorReconnectCts.Cancel(); } catch (ObjectDisposedException) { }
+            }
+            if (priorReconnectWorker != null)
+            {
+                try { await priorReconnectWorker.ConfigureAwait(false); } catch { }
+            }
 
-        WireSessionEvents(session);
-        _sessions[key] = session;
-        StatusChanged?.Invoke(this, $"Connected to {deviceName} ({_sessions.Count} live).");
-        SessionAdded?.Invoke(this, new BleDeviceSessionInfo(key, deviceName));
-        return true;
+            RaiseStatus($"Connecting to {displayName}…");
+
+            IBleGattSession? candidate = null;
+            try
+            {
+                candidate = await _backend.ConnectAsync(key, displayName, connectCts!.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+                candidate = null;
+            }
+            catch (Exception ex)
+            {
+                RaiseStatus($"BLE connection error ({displayName}): {ex.Message}");
+                candidate = null;
+            }
+
+            if (candidate == null)
+            {
+                ClearInFlightConnect(slot, connectTcs!, connectCts!);
+                connectTcs!.TrySetResult(false);
+                return false;
+            }
+
+            bool accepted = false;
+            int liveCount = 0;
+
+            lock (slot.Sync)
+            {
+                if (!IsDisposed
+                    && slot.Generation == myGen
+                    && !slot.ManuallyDisconnected
+                    && !connectCts!.IsCancellationRequested)
+                {
+                    slot.Session = candidate;
+                    slot.DeviceName = displayName;
+                    if (ReferenceEquals(slot.InFlightConnect, connectTcs!.Task))
+                        slot.InFlightConnect = null;
+                    if (ReferenceEquals(slot.ConnectCts, connectCts))
+                        slot.ConnectCts = null;
+                    accepted = true;
+                }
+                else
+                {
+                    if (ReferenceEquals(slot.InFlightConnect, connectTcs!.Task))
+                        slot.InFlightConnect = null;
+                    if (ReferenceEquals(slot.ConnectCts, connectCts))
+                        slot.ConnectCts = null;
+                }
+            }
+
+            if (!accepted)
+            {
+                await SafeDisposeSessionAsync(candidate).ConfigureAwait(false);
+                connectTcs!.TrySetResult(false);
+                return false;
+            }
+
+            WireSessionEvents(slot, candidate, myGen);
+            liveCount = SessionCount;
+            RaiseStatus($"Connected to {displayName} ({liveCount} live).");
+            SessionAdded?.Invoke(this, new BleDeviceSessionInfo(key, displayName));
+            connectTcs!.TrySetResult(true);
+            return true;
+        }
+        catch
+        {
+            ClearInFlightConnect(slot, connectTcs!, connectCts!);
+            connectTcs!.TrySetResult(false);
+            throw;
+        }
+        finally
+        {
+            connectCts?.Dispose();
+        }
     }
 
     public async Task DisconnectAsync(string deviceId)
     {
-        string key = deviceId.Trim().ToUpperInvariant();
+        string key = NormalizeKey(deviceId);
+        if (string.IsNullOrEmpty(key) || !_slots.TryGetValue(key, out var slot))
+            return;
+
         string? removedName = null;
+        IBleGattSession? sessionToDispose = null;
+        CancellationTokenSource? connectCtsToCancel = null;
+        CancellationTokenSource? reconnectCtsToCancel = null;
+        Task? reconnectWorkerToAwait = null;
+        bool hadSessionOrReconnect = false;
 
-        if (_reconnecting.Remove(key, out var pending))
+        lock (slot.Sync)
         {
-            pending.Cts.Cancel();
-            pending.Cts.Dispose();
-            removedName = pending.Name;
+            slot.ManuallyDisconnected = true;
+            slot.Generation++;
+
+            if (slot.ConnectCts != null)
+            {
+                connectCtsToCancel = slot.ConnectCts;
+                slot.ConnectCts = null;
+            }
+
+            if (slot.ReconnectCts != null || slot.ReconnectWorker != null)
+            {
+                reconnectCtsToCancel = slot.ReconnectCts;
+                reconnectWorkerToAwait = slot.ReconnectWorker;
+                slot.ReconnectCts = null;
+                slot.ReconnectWorker = null;
+                removedName = slot.DeviceName;
+                hadSessionOrReconnect = true;
+            }
+
+            if (slot.Session != null)
+            {
+                sessionToDispose = slot.Session;
+                slot.Session = null;
+                removedName = sessionToDispose.DeviceName;
+                hadSessionOrReconnect = true;
+            }
         }
 
-        if (_sessions.Remove(key, out var session))
+        if (connectCtsToCancel != null)
         {
-            removedName = session.DeviceName;
-            await session.DisposeAsync();
+            try { connectCtsToCancel.Cancel(); } catch (ObjectDisposedException) { }
         }
 
-        if (removedName != null)
+        if (reconnectCtsToCancel != null)
         {
-            StatusChanged?.Invoke(this, $"{removedName} disconnected.");
+            try { reconnectCtsToCancel.Cancel(); } catch (ObjectDisposedException) { }
+        }
+
+        if (reconnectWorkerToAwait != null)
+        {
+            try { await reconnectWorkerToAwait.ConfigureAwait(false); } catch { }
+        }
+
+        if (sessionToDispose != null)
+        {
+            await SafeDisposeSessionAsync(sessionToDispose).ConfigureAwait(false);
+        }
+
+        if (hadSessionOrReconnect && removedName != null && !IsDisposed)
+        {
+            RaiseStatus($"{removedName} disconnected.");
             SessionRemoved?.Invoke(this, new BleDeviceSessionInfo(key, removedName));
         }
     }
 
-    private void WireSessionEvents(IBleGattSession session)
+    private void WireSessionEvents(DeviceSlot slot, IBleGattSession session, long sessionGen)
     {
         session.BpmReceived += (_, bpm) =>
         {
+            if (IsDisposed) return;
+
+            bool valid;
+            lock (slot.Sync)
+            {
+                valid = !IsDisposed
+                    && slot.Generation == sessionGen
+                    && ReferenceEquals(slot.Session, session);
+            }
+            if (!valid) return;
+
             HeartRateChanged?.Invoke(this, new HeartRateReading
             {
                 Bpm = bpm,
@@ -131,71 +398,235 @@ public sealed class BleHeartRateService : IAsyncDisposable
             });
         };
 
-        session.DisconnectedUnexpectedly += (_, _) => OnUnexpectedDisconnect(session);
+        session.DisconnectedUnexpectedly += (_, _) =>
+        {
+            if (IsDisposed) return;
+            TrackBackgroundTask(HandleUnexpectedDisconnectAsync(slot, session, sessionGen));
+        };
     }
 
-    private async void OnUnexpectedDisconnect(IBleGattSession lostSession)
+    private async Task HandleUnexpectedDisconnectAsync(DeviceSlot slot, IBleGattSession lostSession, long expectedGen)
     {
-        string id = lostSession.DeviceId;
+        string key = NormalizeKey(lostSession.DeviceId);
         string name = lostSession.DeviceName;
+        bool shouldReconnect;
+        CancellationTokenSource? reconnectCts = null;
+        long reconnectGen = 0;
 
-        if (!_sessions.Remove(id)) return;
-        await lostSession.DisposeAsync();
-
-        if (!AutoReconnect)
+        lock (slot.Sync)
         {
-            StatusChanged?.Invoke(this, $"{name} disconnected unexpectedly.");
-            SessionRemoved?.Invoke(this, new BleDeviceSessionInfo(id, name));
-            return;
-        }
-
-        StatusChanged?.Invoke(this, $"{name} signal lost — auto-reconnecting…");
-        var cts = new CancellationTokenSource();
-        _reconnecting[id] = (name, cts);
-        SessionReconnectStateChanged?.Invoke(this, new SessionReconnectStateEventArgs(id, name, IsReconnecting: true));
-        _ = ReconnectLoopAsync(id, name, cts.Token);
-    }
-
-    private async Task ReconnectLoopAsync(string deviceId, string deviceName, CancellationToken ct)
-    {
-        while (!ct.IsCancellationRequested)
-        {
-            try { await Task.Delay(TimeSpan.FromSeconds(4), ct); }
-            catch (OperationCanceledException) { return; }
-
-            if (ct.IsCancellationRequested || !_reconnecting.ContainsKey(deviceId))
-                return;
-
-            var candidate = await _backend.ConnectAsync(deviceId, deviceName, ct);
-            if (candidate == null) continue;
-
-            if (ct.IsCancellationRequested || !_reconnecting.ContainsKey(deviceId))
+            if (IsDisposed
+                || slot.Generation != expectedGen
+                || !ReferenceEquals(slot.Session, lostSession))
             {
-                await candidate.DisposeAsync();
                 return;
             }
 
-            CancelReconnectLoop(deviceId);
-            WireSessionEvents(candidate);
-            _sessions[deviceId] = candidate;
-            StatusChanged?.Invoke(this, $"Reconnected to {deviceName}.");
-            SessionReconnectStateChanged?.Invoke(this, new SessionReconnectStateEventArgs(deviceId, deviceName, IsReconnecting: false));
+            slot.Session = null;
+            reconnectGen = ++slot.Generation;
+            shouldReconnect = AutoReconnect && !slot.ManuallyDisconnected;
+
+            if (shouldReconnect)
+            {
+                reconnectCts = CancellationTokenSource.CreateLinkedTokenSource(_serviceCts.Token);
+                slot.ReconnectCts = reconnectCts;
+                slot.DeviceName = name;
+            }
+        }
+
+        await SafeDisposeSessionAsync(lostSession).ConfigureAwait(false);
+
+        if (IsDisposed)
+        {
+            reconnectCts?.Dispose();
             return;
+        }
+
+        if (!shouldReconnect)
+        {
+            RaiseStatus($"{name} disconnected unexpectedly.");
+            SessionRemoved?.Invoke(this, new BleDeviceSessionInfo(key, name));
+            return;
+        }
+
+        RaiseStatus($"{name} signal lost — auto-reconnecting…");
+        SessionReconnectStateChanged?.Invoke(
+            this,
+            new SessionReconnectStateEventArgs(key, name, IsReconnecting: true, Attempt: 0, NextRetryDelay: null));
+
+        var worker = Task.Run(() => ReconnectLoopAsync(key, name, slot, reconnectGen, reconnectCts!));
+        TrackBackgroundTask(worker);
+
+        lock (slot.Sync)
+        {
+            if (slot.Generation == reconnectGen && ReferenceEquals(slot.ReconnectCts, reconnectCts))
+            {
+                slot.ReconnectWorker = worker;
+            }
         }
     }
 
-    private void CancelReconnectLoop(string key)
+    private async Task ReconnectLoopAsync(
+        string deviceId,
+        string deviceName,
+        DeviceSlot slot,
+        long myGen,
+        CancellationTokenSource reconnectCts)
     {
-        if (_reconnecting.Remove(key, out var pending))
+        var ct = reconnectCts.Token;
+        int attempt = 0;
+
+        try
         {
-            pending.Cts.Cancel();
-            pending.Cts.Dispose();
+            while (!ct.IsCancellationRequested && !IsDisposed)
+            {
+                TimeSpan delay = _backoffPolicy.GetDelay(attempt);
+                attempt++;
+
+                if (!IsReconnectStillValid(slot, myGen))
+                    return;
+
+                RaiseStatus($"Reconnecting to {deviceName} in {delay.TotalSeconds:0.#}s (attempt {attempt})…");
+                SessionReconnectStateChanged?.Invoke(
+                    this,
+                    new SessionReconnectStateEventArgs(deviceId, deviceName, IsReconnecting: true, Attempt: attempt, NextRetryDelay: delay));
+
+                try
+                {
+                    await _delayAsync(delay, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+
+                if (ct.IsCancellationRequested || !IsReconnectStillValid(slot, myGen))
+                    return;
+
+                IBleGattSession? candidate = null;
+                try
+                {
+                    candidate = await _backend.ConnectAsync(deviceId, deviceName, ct).ConfigureAwait(false);
+                }
+                catch (OperationCanceledException)
+                {
+                    return;
+                }
+                catch
+                {
+                    candidate = null;
+                }
+
+                if (candidate == null)
+                    continue;
+
+                bool accepted = false;
+                long sessionGen = 0;
+
+                lock (slot.Sync)
+                {
+                    if (!IsDisposed
+                        && slot.Generation == myGen
+                        && !slot.ManuallyDisconnected
+                        && !ct.IsCancellationRequested)
+                    {
+                        sessionGen = ++slot.Generation;
+                        slot.Session = candidate;
+                        slot.DeviceName = deviceName;
+                        if (ReferenceEquals(slot.ReconnectCts, reconnectCts))
+                        {
+                            slot.ReconnectCts = null;
+                            slot.ReconnectWorker = null;
+                        }
+                        accepted = true;
+                    }
+                }
+
+                if (!accepted)
+                {
+                    await SafeDisposeSessionAsync(candidate).ConfigureAwait(false);
+                    return;
+                }
+
+                WireSessionEvents(slot, candidate, sessionGen);
+                RaiseStatus($"Reconnected to {deviceName}.");
+                SessionReconnectStateChanged?.Invoke(
+                    this,
+                    new SessionReconnectStateEventArgs(deviceId, deviceName, IsReconnecting: false, Attempt: 0, NextRetryDelay: null));
+                return;
+            }
         }
+        finally
+        {
+            lock (slot.Sync)
+            {
+                if (ReferenceEquals(slot.ReconnectCts, reconnectCts))
+                {
+                    slot.ReconnectCts = null;
+                    slot.ReconnectWorker = null;
+                }
+            }
+            reconnectCts.Dispose();
+        }
+    }
+
+    private bool IsReconnectStillValid(DeviceSlot slot, long expectedGen)
+    {
+        lock (slot.Sync)
+        {
+            return !IsDisposed
+                && slot.Generation == expectedGen
+                && !slot.ManuallyDisconnected;
+        }
+    }
+
+    private static void ClearInFlightConnect(DeviceSlot slot, TaskCompletionSource<bool> tcs, CancellationTokenSource cts)
+    {
+        lock (slot.Sync)
+        {
+            if (ReferenceEquals(slot.InFlightConnect, tcs.Task))
+                slot.InFlightConnect = null;
+            if (ReferenceEquals(slot.ConnectCts, cts))
+                slot.ConnectCts = null;
+        }
+    }
+
+    private void TrackBackgroundTask(Task task)
+    {
+        int id = Interlocked.Increment(ref _nextBgTaskId);
+        _backgroundTasks[id] = task;
+        _ = task.ContinueWith(
+            _ => { _backgroundTasks.TryRemove(id, out Task? _); },
+            CancellationToken.None,
+            TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
+    }
+
+    private static async Task SafeDisposeSessionAsync(IBleGattSession session)
+    {
+        try { await session.DisposeAsync().ConfigureAwait(false); }
+        catch { /* best-effort cleanup */ }
+    }
+
+    private void RaiseStatus(string message)
+    {
+        if (!IsDisposed)
+            StatusChanged?.Invoke(this, message);
+    }
+
+    private void OnBackendStatusMessage(object? sender, string msg) => RaiseStatus(msg);
+
+    private void OnBackendScanStoppedUnexpectedly(object? sender, EventArgs e)
+    {
+        if (!IsDisposed)
+            ScanningStoppedUnexpectedly?.Invoke(this, EventArgs.Empty);
     }
 
     private void OnBackendAdvertisement(object? sender, BleAdvertisementPacket pkt)
     {
-        string id = pkt.DeviceId.Trim().ToUpperInvariant();
+        if (IsDisposed) return;
+
+        string id = NormalizeKey(pkt.DeviceId);
         if (string.IsNullOrEmpty(id)) return;
 
         string? adName = pkt.LocalName?.Trim();
@@ -221,24 +652,86 @@ public sealed class BleHeartRateService : IAsyncDisposable
             _adCache[id] = (resolvedName, resolvedHr, resolvedAddr);
         }
 
-        DeviceDiscovered?.Invoke(this, new BleDeviceInfo(id, resolvedName, pkt.Rssi, resolvedHr, resolvedAddr));
+        if (!IsDisposed)
+            DeviceDiscovered?.Invoke(this, new BleDeviceInfo(id, resolvedName, pkt.Rssi, resolvedHr, resolvedAddr));
     }
 
     public async ValueTask DisposeAsync()
     {
-        await StopScanningAsync();
-        foreach (var (_, cts) in _reconnecting.Values)
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        _backend.AdvertisementReceived -= OnBackendAdvertisement;
+        _backend.StatusMessage -= OnBackendStatusMessage;
+        _backend.ScanStoppedUnexpectedly -= OnBackendScanStoppedUnexpectedly;
+
+        try { _serviceCts.Cancel(); } catch { }
+
+        await StopScanningAsync().ConfigureAwait(false);
+
+        var sessionsToDispose = new List<IBleGattSession>();
+        var tasksToAwait = new List<Task>();
+
+        foreach (var slot in _slots.Values)
         {
-            cts.Cancel();
-            cts.Dispose();
+            CancellationTokenSource? connectCts;
+            CancellationTokenSource? reconnectCts;
+
+            lock (slot.Sync)
+            {
+                slot.ManuallyDisconnected = true;
+                slot.Generation++;
+
+                connectCts = slot.ConnectCts;
+                slot.ConnectCts = null;
+
+                reconnectCts = slot.ReconnectCts;
+                slot.ReconnectCts = null;
+
+                if (slot.ReconnectWorker != null)
+                {
+                    tasksToAwait.Add(slot.ReconnectWorker);
+                    slot.ReconnectWorker = null;
+                }
+
+                if (slot.InFlightConnect != null)
+                {
+                    tasksToAwait.Add(slot.InFlightConnect);
+                    slot.InFlightConnect = null;
+                }
+
+                if (slot.Session != null)
+                {
+                    sessionsToDispose.Add(slot.Session);
+                    slot.Session = null;
+                }
+            }
+
+            if (connectCts != null) { try { connectCts.Cancel(); } catch (ObjectDisposedException) { } }
+            if (reconnectCts != null) { try { reconnectCts.Cancel(); } catch (ObjectDisposedException) { } }
         }
-        _reconnecting.Clear();
 
-        foreach (var s in _sessions.Values)
-            await s.DisposeAsync();
-        _sessions.Clear();
+        tasksToAwait.AddRange(_backgroundTasks.Values);
 
-        await _backend.DisposeAsync();
+        if (tasksToAwait.Count > 0)
+        {
+            try
+            {
+                await Task.WhenAll(tasksToAwait).WaitAsync(TimeSpan.FromSeconds(5)).ConfigureAwait(false);
+            }
+            catch { /* cancellation or bounded shutdown timeout */ }
+        }
+
+        foreach (var session in sessionsToDispose)
+        {
+            await SafeDisposeSessionAsync(session).ConfigureAwait(false);
+        }
+
+        _slots.Clear();
+
+        try { await _backend.DisposeAsync().ConfigureAwait(false); } catch { }
+        _serviceCts.Dispose();
+        _scanGate.Dispose();
     }
 
     private sealed class UnsupportedBleBackend : IBlePlatformBackend

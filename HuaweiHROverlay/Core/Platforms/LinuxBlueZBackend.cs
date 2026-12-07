@@ -10,6 +10,9 @@ public interface IBlueZObjectManager : IDBusObject
     Task<IDisposable> WatchInterfacesAddedAsync(
         Action<(ObjectPath path, IDictionary<string, IDictionary<string, object>> interfaces)> handler,
         Action<Exception>? onError = null);
+    Task<IDisposable> WatchInterfacesRemovedAsync(
+        Action<(ObjectPath path, string[] interfaces)> handler,
+        Action<Exception>? onError = null);
 }
 
 [DBusInterface("org.bluez.Adapter1")]
@@ -42,8 +45,7 @@ public interface IBlueZGattCharacteristic1 : IDBusObject
 
 /// <summary>
 /// Native Linux Bluetooth LE backend powered by BlueZ over System D-Bus (org.bluez).
-/// Works out of the box across Debian/Ubuntu, Arch Linux, Fedora, openSUSE, and derivatives
-/// without requiring root privileges.
+/// Works across Debian/Ubuntu, Arch Linux, Fedora, openSUSE, and derivatives without root privileges.
 /// </summary>
 public sealed class LinuxBlueZBackend : IBlePlatformBackend
 {
@@ -51,12 +53,16 @@ public sealed class LinuxBlueZBackend : IBlePlatformBackend
     private const string HrServiceUuidStr = "0000180d-0000-1000-8000-00805f9b34fb";
     private const string HrCharUuidStr = "00002a37-0000-1000-8000-00805f9b34fb";
 
+    private readonly SemaphoreSlim _dbusInitGate = new(1, 1);
     private Connection? _dbus;
     private IBlueZObjectManager? _objectManager;
     private IBlueZAdapter1? _adapter;
+    private ObjectPath _adapterPath;
     private IDisposable? _interfacesAddedWatcher;
+    private IDisposable? _interfacesRemovedWatcher;
     private readonly ConcurrentDictionary<string, IDisposable> _deviceWatchers = new();
     private readonly ConcurrentDictionary<string, ObjectPath> _devicePathsById = new(StringComparer.OrdinalIgnoreCase);
+    private int _disposed;
 
     public string PlatformName => "Linux BlueZ (D-Bus)";
     public bool IsScanning { get; private set; }
@@ -65,47 +71,104 @@ public sealed class LinuxBlueZBackend : IBlePlatformBackend
     public event EventHandler<string>? StatusMessage;
     public event EventHandler? ScanStoppedUnexpectedly;
 
-    private async Task<bool> EnsureConnectedToBlueZAsync()
-    {
-        if (_dbus != null && _objectManager != null && _adapter != null)
-            return true;
+    private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
 
+    private async Task<bool> EnsureConnectedToBlueZAsync(CancellationToken ct = default)
+    {
+        if (IsDisposed) return false;
+
+        await _dbusInitGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            _dbus = new Connection(Address.System);
-            await _dbus.ConnectAsync();
-            _objectManager = _dbus.CreateProxy<IBlueZObjectManager>(BlueZService, new ObjectPath("/"));
+            if (IsDisposed) return false;
 
-            var objects = await _objectManager.GetManagedObjectsAsync();
-            var adapterEntry = objects.FirstOrDefault(kv => kv.Value.ContainsKey("org.bluez.Adapter1"));
-            if (adapterEntry.Value == null)
+            if (_dbus != null && _objectManager != null && _adapter != null)
             {
-                StatusMessage?.Invoke(this, "No Bluetooth adapter found in BlueZ. Plug in a BT 5.0+ adapter and ensure 'bluetooth' service is running.");
-                return false;
+                // Verify the cached adapter proxy is still alive and powered.
+                try
+                {
+                    bool stillPowered = await _adapter.GetAsync<bool>("Powered").WaitAsync(ct).ConfigureAwait(false);
+                    if (stillPowered) return true;
+                    StatusMessage?.Invoke(this, "Bluetooth adapter is powered OFF. Turn Bluetooth on in desktop settings or run 'bluetoothctl power on'.");
+                    return false;
+                }
+                catch (OperationCanceledException)
+                {
+                    return false;
+                }
+                catch
+                {
+                    ResetBlueZConnectionUnlocked();
+                }
             }
 
-            _adapter = _dbus.CreateProxy<IBlueZAdapter1>(BlueZService, adapterEntry.Key);
-            bool powered = false;
-            try { powered = await _adapter.GetAsync<bool>("Powered"); } catch { }
-            if (!powered)
+            try
             {
-                StatusMessage?.Invoke(this, "Bluetooth adapter is powered OFF. Turn Bluetooth on in desktop settings or run 'bluetoothctl power on'.");
+                _dbus = new Connection(Address.System);
+                await _dbus.ConnectAsync().WaitAsync(ct).ConfigureAwait(false);
+                _objectManager = _dbus.CreateProxy<IBlueZObjectManager>(BlueZService, new ObjectPath("/"));
+
+                var objects = await _objectManager.GetManagedObjectsAsync().WaitAsync(ct).ConfigureAwait(false);
+                var adapterEntry = objects.FirstOrDefault(kv => kv.Value.ContainsKey("org.bluez.Adapter1"));
+                if (adapterEntry.Value == null)
+                {
+                    StatusMessage?.Invoke(this, "No Bluetooth adapter found in BlueZ. Plug in a BT 5.0+ adapter and ensure 'bluetooth' service is running.");
+                    ResetBlueZConnectionUnlocked();
+                    return false;
+                }
+
+                _adapterPath = adapterEntry.Key;
+                _adapter = _dbus.CreateProxy<IBlueZAdapter1>(BlueZService, _adapterPath);
+                bool powered = false;
+                try { powered = await _adapter.GetAsync<bool>("Powered").WaitAsync(ct).ConfigureAwait(false); } catch { }
+                if (!powered)
+                {
+                    StatusMessage?.Invoke(this, "Bluetooth adapter is powered OFF. Turn Bluetooth on in desktop settings or run 'bluetoothctl power on'.");
+                    return false;
+                }
+
+                return true;
+            }
+            catch (OperationCanceledException)
+            {
                 return false;
             }
-
-            return true;
+            catch (Exception ex)
+            {
+                ResetBlueZConnectionUnlocked();
+                StatusMessage?.Invoke(this, $"Could not connect to Linux BlueZ D-Bus: {ex.Message}. Ensure 'sudo systemctl start bluetooth' is active.");
+                return false;
+            }
         }
-        catch (Exception ex)
+        finally
         {
-            StatusMessage?.Invoke(this, $"Could not connect to Linux BlueZ D-Bus: {ex.Message}. Ensure 'sudo systemctl start bluetooth' is active.");
-            return false;
+            _dbusInitGate.Release();
         }
+    }
+
+    private void ResetBlueZConnectionUnlocked()
+    {
+        _interfacesAddedWatcher?.Dispose();
+        _interfacesAddedWatcher = null;
+        _interfacesRemovedWatcher?.Dispose();
+        _interfacesRemovedWatcher = null;
+
+        foreach (var d in _deviceWatchers.Values)
+            d.Dispose();
+        _deviceWatchers.Clear();
+
+        _adapter = null;
+        _adapterPath = default;
+        _objectManager = null;
+
+        try { _dbus?.Dispose(); } catch { }
+        _dbus = null;
     }
 
     public async Task StartScanningAsync()
     {
-        if (IsScanning) return;
-        if (!await EnsureConnectedToBlueZAsync() || _objectManager == null || _adapter == null || _dbus == null)
+        if (IsScanning || IsDisposed) return;
+        if (!await EnsureConnectedToBlueZAsync().ConfigureAwait(false) || _objectManager == null || _adapter == null || _dbus == null)
         {
             ScanStoppedUnexpectedly?.Invoke(this, EventArgs.Empty);
             return;
@@ -113,26 +176,59 @@ public sealed class LinuxBlueZBackend : IBlePlatformBackend
 
         try
         {
-            var objects = await _objectManager.GetManagedObjectsAsync();
+            var objects = await _objectManager.GetManagedObjectsAsync().ConfigureAwait(false);
             foreach (var (path, ifaces) in objects)
             {
                 if (ifaces.TryGetValue("org.bluez.Device1", out var props))
-                    await TrackAndPublishDeviceAsync(path, props);
+                    await TrackAndPublishDeviceAsync(path, props).ConfigureAwait(false);
             }
 
             _interfacesAddedWatcher = await _objectManager.WatchInterfacesAddedAsync(
                 async tuple =>
                 {
+                    if (IsDisposed) return;
                     if (tuple.interfaces.TryGetValue("org.bluez.Device1", out var props))
-                        await TrackAndPublishDeviceAsync(tuple.path, props);
+                        await TrackAndPublishDeviceAsync(tuple.path, props).ConfigureAwait(false);
                 },
                 ex =>
                 {
-                    if (!IsScanning) return;
+                    if (!IsScanning || IsDisposed) return;
                     IsScanning = false;
                     StatusMessage?.Invoke(this, $"BlueZ discovery stream interrupted: {ex.Message}");
                     ScanStoppedUnexpectedly?.Invoke(this, EventArgs.Empty);
-                });
+                }).ConfigureAwait(false);
+
+            _interfacesRemovedWatcher = await _objectManager.WatchInterfacesRemovedAsync(
+                tuple =>
+                {
+                    if (IsDisposed) return;
+                    string removedPath = tuple.path.ToString();
+
+                    if (tuple.interfaces.Contains("org.bluez.Device1"))
+                    {
+                        if (_deviceWatchers.TryRemove(removedPath, out var w))
+                            w.Dispose();
+                    }
+
+                    if (tuple.interfaces.Contains("org.bluez.Adapter1")
+                        && string.Equals(removedPath, _adapterPath.ToString(), StringComparison.Ordinal))
+                    {
+                        _adapter = null;
+                        if (IsScanning)
+                        {
+                            IsScanning = false;
+                            StatusMessage?.Invoke(this, "Bluetooth adapter was removed or disconnected.");
+                            ScanStoppedUnexpectedly?.Invoke(this, EventArgs.Empty);
+                        }
+                    }
+                },
+                ex =>
+                {
+                    if (!IsScanning || IsDisposed) return;
+                    IsScanning = false;
+                    StatusMessage?.Invoke(this, $"BlueZ object watch interrupted: {ex.Message}");
+                    ScanStoppedUnexpectedly?.Invoke(this, EventArgs.Empty);
+                }).ConfigureAwait(false);
 
             try
             {
@@ -140,15 +236,16 @@ public sealed class LinuxBlueZBackend : IBlePlatformBackend
                 {
                     ["Transport"] = "le",
                     ["DuplicateData"] = true
-                });
+                }).ConfigureAwait(false);
             }
             catch { /* Some older kernels/controllers reject DuplicateData; standard LE scan still works */ }
 
-            await _adapter.StartDiscoveryAsync();
+            await _adapter.StartDiscoveryAsync().ConfigureAwait(false);
             IsScanning = true;
         }
         catch (Exception ex)
         {
+            await CleanupDiscoveryWatchersAsync().ConfigureAwait(false);
             StatusMessage?.Invoke(this, $"BlueZ scan failed: {ex.Message}");
             ScanStoppedUnexpectedly?.Invoke(this, EventArgs.Empty);
         }
@@ -159,21 +256,30 @@ public sealed class LinuxBlueZBackend : IBlePlatformBackend
         if (!IsScanning) return;
         IsScanning = false;
 
+        await CleanupDiscoveryWatchersAsync().ConfigureAwait(false);
+
+        if (_adapter != null)
+        {
+            try { await _adapter.StopDiscoveryAsync().ConfigureAwait(false); } catch { }
+        }
+    }
+
+    private Task CleanupDiscoveryWatchersAsync()
+    {
         _interfacesAddedWatcher?.Dispose();
         _interfacesAddedWatcher = null;
+        _interfacesRemovedWatcher?.Dispose();
+        _interfacesRemovedWatcher = null;
 
         foreach (var d in _deviceWatchers.Values)
             d.Dispose();
         _deviceWatchers.Clear();
-
-        if (_adapter != null)
-        {
-            try { await _adapter.StopDiscoveryAsync(); } catch { }
-        }
+        return Task.CompletedTask;
     }
 
     private async Task TrackAndPublishDeviceAsync(ObjectPath path, IDictionary<string, object> initialProps)
     {
+        if (IsDisposed) return;
         PublishFromProperties(path, initialProps);
 
         string pathKey = path.ToString();
@@ -184,15 +290,16 @@ public sealed class LinuxBlueZBackend : IBlePlatformBackend
             var devProxy = _dbus.CreateProxy<IBlueZDevice1>(BlueZService, path);
             var watcher = await devProxy.WatchPropertiesAsync(async _ =>
             {
+                if (IsDisposed) return;
                 try
                 {
-                    var all = await devProxy.GetAllAsync();
+                    var all = await devProxy.GetAllAsync().ConfigureAwait(false);
                     PublishFromProperties(path, all);
                 }
                 catch { }
-            });
+            }).ConfigureAwait(false);
 
-            if (!_deviceWatchers.TryAdd(pathKey, watcher))
+            if (IsDisposed || !_deviceWatchers.TryAdd(pathKey, watcher))
                 watcher.Dispose();
         }
         catch { }
@@ -200,6 +307,7 @@ public sealed class LinuxBlueZBackend : IBlePlatformBackend
 
     private void PublishFromProperties(ObjectPath path, IDictionary<string, object> props)
     {
+        if (IsDisposed) return;
         if (!props.TryGetValue("Address", out var addrObj) || addrObj is not string rawAddr || string.IsNullOrWhiteSpace(rawAddr))
             return;
 
@@ -237,24 +345,38 @@ public sealed class LinuxBlueZBackend : IBlePlatformBackend
 
     public async Task<IBleGattSession?> ConnectAsync(string deviceId, string deviceName, CancellationToken ct = default)
     {
-        if (!await EnsureConnectedToBlueZAsync() || _dbus == null || _objectManager == null)
+        if (IsDisposed || ct.IsCancellationRequested)
+            return null;
+
+        if (!await EnsureConnectedToBlueZAsync(ct).ConfigureAwait(false) || _dbus == null || _objectManager == null)
             return null;
 
         string normId = deviceId.Replace(":", "", StringComparison.Ordinal).Trim().ToUpperInvariant();
         if (!_devicePathsById.TryGetValue(normId, out ObjectPath devPath))
         {
-            // Scan managed objects in case device is already paired/known to BlueZ
-            var objects = await _objectManager.GetManagedObjectsAsync();
-            foreach (var (p, ifaces) in objects)
+            try
             {
-                if (ifaces.TryGetValue("org.bluez.Device1", out var props)
-                    && props.TryGetValue("Address", out var a) && a is string addr
-                    && addr.Replace(":", "", StringComparison.Ordinal).Equals(normId, StringComparison.OrdinalIgnoreCase))
+                var objects = await _objectManager.GetManagedObjectsAsync().WaitAsync(ct).ConfigureAwait(false);
+                foreach (var (p, ifaces) in objects)
                 {
-                    devPath = p;
-                    _devicePathsById[normId] = p;
-                    break;
+                    if (ifaces.TryGetValue("org.bluez.Device1", out var props)
+                        && props.TryGetValue("Address", out var a) && a is string addr
+                        && addr.Replace(":", "", StringComparison.Ordinal).Equals(normId, StringComparison.OrdinalIgnoreCase))
+                    {
+                        devPath = p;
+                        _devicePathsById[normId] = p;
+                        break;
+                    }
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                return null;
+            }
+            catch (Exception ex)
+            {
+                StatusMessage?.Invoke(this, $"BlueZ lookup error ({deviceName}): {ex.Message}");
+                return null;
             }
         }
 
@@ -265,10 +387,10 @@ public sealed class LinuxBlueZBackend : IBlePlatformBackend
         }
 
         var session = new BlueZGattSession(_dbus, _objectManager, devPath, normId, deviceName);
-        bool ok = await session.OpenAsync(msg => StatusMessage?.Invoke(this, msg), ct);
+        bool ok = await session.OpenAsync(msg => StatusMessage?.Invoke(this, msg), ct).ConfigureAwait(false);
         if (!ok)
         {
-            await session.DisposeAsync();
+            await session.DisposeAsync().ConfigureAwait(false);
             return null;
         }
         return session;
@@ -276,9 +398,21 @@ public sealed class LinuxBlueZBackend : IBlePlatformBackend
 
     public async ValueTask DisposeAsync()
     {
-        await StopScanningAsync();
-        _dbus?.Dispose();
-        _dbus = null;
+        if (Interlocked.Exchange(ref _disposed, 1) != 0)
+            return;
+
+        await StopScanningAsync().ConfigureAwait(false);
+
+        await _dbusInitGate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            ResetBlueZConnectionUnlocked();
+        }
+        finally
+        {
+            _dbusInitGate.Release();
+            _dbusInitGate.Dispose();
+        }
     }
 
     private sealed class BlueZGattSession(
@@ -292,7 +426,7 @@ public sealed class LinuxBlueZBackend : IBlePlatformBackend
         private IBlueZGattCharacteristic1? _char;
         private IDisposable? _charPropWatch;
         private IDisposable? _devPropWatch;
-        private bool _disposed;
+        private int _disposed;
 
         public string DeviceId { get; } = deviceId;
         public string DeviceName { get; } = deviceName;
@@ -300,17 +434,23 @@ public sealed class LinuxBlueZBackend : IBlePlatformBackend
         public event EventHandler<int>? BpmReceived;
         public event EventHandler? DisconnectedUnexpectedly;
 
+        private bool IsDisposed => Volatile.Read(ref _disposed) != 0;
+
         public async Task<bool> OpenAsync(Action<string> reportStatus, CancellationToken ct)
         {
             try
             {
+                ct.ThrowIfCancellationRequested();
                 _device = dbus.CreateProxy<IBlueZDevice1>(BlueZService, devicePath);
 
                 bool alreadyConnected = false;
-                try { alreadyConnected = await _device.GetAsync<bool>("Connected"); } catch { }
+                try { alreadyConnected = await _device.GetAsync<bool>("Connected").WaitAsync(ct).ConfigureAwait(false); }
+                catch (OperationCanceledException) { throw; }
+                catch { }
+
                 if (!alreadyConnected)
                 {
-                    await _device.ConnectAsync();
+                    await _device.ConnectAsync().WaitAsync(ct).ConfigureAwait(false);
                 }
 
                 // Wait for GATT ServicesResolved == true (typically 0.5s - 4s on Linux BlueZ)
@@ -318,13 +458,16 @@ public sealed class LinuxBlueZBackend : IBlePlatformBackend
                 {
                     ct.ThrowIfCancellationRequested();
                     bool resolved = false;
-                    try { resolved = await _device.GetAsync<bool>("ServicesResolved"); } catch { }
+                    try { resolved = await _device.GetAsync<bool>("ServicesResolved").WaitAsync(ct).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { throw; }
+                    catch { }
+
                     if (resolved) break;
-                    await Task.Delay(250, ct);
+                    await Task.Delay(250, ct).ConfigureAwait(false);
                 }
 
                 string prefix = devicePath.ToString() + "/";
-                var objects = await objectManager.GetManagedObjectsAsync();
+                var objects = await objectManager.GetManagedObjectsAsync().WaitAsync(ct).ConfigureAwait(false);
                 ObjectPath? hrCharPath = null;
 
                 foreach (var (p, ifaces) in objects)
@@ -349,7 +492,7 @@ public sealed class LinuxBlueZBackend : IBlePlatformBackend
                 _char = dbus.CreateProxy<IBlueZGattCharacteristic1>(BlueZService, hrCharPath.Value);
                 _charPropWatch = await _char.WatchPropertiesAsync(changes =>
                 {
-                    if (_disposed) return;
+                    if (IsDisposed) return;
                     foreach (var kv in changes.Changed)
                     {
                         if (kv.Key == "Value" && kv.Value is byte[] bytes && BleHrPacketParser.TryParseBpm(bytes, out int bpm))
@@ -357,13 +500,13 @@ public sealed class LinuxBlueZBackend : IBlePlatformBackend
                             BpmReceived?.Invoke(this, bpm);
                         }
                     }
-                });
+                }).WaitAsync(ct).ConfigureAwait(false);
 
-                await _char.StartNotifyAsync();
+                await _char.StartNotifyAsync().WaitAsync(ct).ConfigureAwait(false);
 
                 _devPropWatch = await _device.WatchPropertiesAsync(changes =>
                 {
-                    if (_disposed) return;
+                    if (IsDisposed) return;
                     foreach (var kv in changes.Changed)
                     {
                         if (kv.Key == "Connected" && kv.Value is bool isConn && !isConn)
@@ -371,9 +514,13 @@ public sealed class LinuxBlueZBackend : IBlePlatformBackend
                             DisconnectedUnexpectedly?.Invoke(this, EventArgs.Empty);
                         }
                     }
-                });
+                }).WaitAsync(ct).ConfigureAwait(false);
 
-                return true;
+                return !IsDisposed && !ct.IsCancellationRequested;
+            }
+            catch (OperationCanceledException)
+            {
+                return false;
             }
             catch (Exception ex)
             {
@@ -384,22 +531,22 @@ public sealed class LinuxBlueZBackend : IBlePlatformBackend
 
         public async ValueTask DisposeAsync()
         {
-            if (_disposed) return;
-            _disposed = true;
+            if (Interlocked.Exchange(ref _disposed, 1) != 0)
+                return;
 
-            _charPropWatch?.Dispose();
-            _devPropWatch?.Dispose();
+            Interlocked.Exchange(ref _charPropWatch, null)?.Dispose();
+            Interlocked.Exchange(ref _devPropWatch, null)?.Dispose();
 
-            if (_char != null)
+            var ch = Interlocked.Exchange(ref _char, null);
+            if (ch != null)
             {
-                try { await _char.StopNotifyAsync(); } catch { }
-                _char = null;
+                try { await ch.StopNotifyAsync().WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); } catch { }
             }
 
-            if (_device != null)
+            var dev = Interlocked.Exchange(ref _device, null);
+            if (dev != null)
             {
-                try { await _device.DisconnectAsync(); } catch { }
-                _device = null;
+                try { await dev.DisconnectAsync().WaitAsync(TimeSpan.FromSeconds(2)).ConfigureAwait(false); } catch { }
             }
         }
     }
