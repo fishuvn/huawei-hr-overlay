@@ -131,6 +131,53 @@ public sealed class WebSocketServerTests
         Assert.Equal(0, server.ClientCount);
     }
 
+    [Fact]
+    public async Task UntrustedOrigin_IsRejectedWith403_WhileLocalOverlayOriginIsAllowed()
+    {
+        int wsPort = GetFreeLoopbackPort();
+        int httpPort = GetFreeLoopbackPort();
+        await using var server = new WebSocketServer(wsPort, allowedHttpPort: httpPort);
+        server.Start();
+
+        // Untrusted browser origin must be rejected before upgrade.
+        using (var evilWs = new ClientWebSocket())
+        {
+            evilWs.Options.SetRequestHeader("Origin", "https://evil.example");
+            await Assert.ThrowsAsync<WebSocketException>(() =>
+                evilWs.ConnectAsync(new Uri($"ws://localhost:{wsPort}/"), CancellationToken.None));
+        }
+
+        // Wrong local port origin must also be rejected.
+        using (var wrongPortWs = new ClientWebSocket())
+        {
+            wrongPortWs.Options.SetRequestHeader("Origin", $"http://localhost:{httpPort + 1}");
+            await Assert.ThrowsAsync<WebSocketException>(() =>
+                wrongPortWs.ConnectAsync(new Uri($"ws://localhost:{wsPort}/"), CancellationToken.None));
+        }
+
+        // Invalid device query must be rejected.
+        using (var badDeviceWs = new ClientWebSocket())
+        {
+            badDeviceWs.Options.SetRequestHeader("Origin", $"http://localhost:{httpPort}");
+            await Assert.ThrowsAsync<WebSocketException>(() =>
+                badDeviceWs.ConnectAsync(new Uri($"ws://localhost:{wsPort}/?device=bad%2Fid"), CancellationToken.None));
+        }
+
+        Assert.Equal(0, server.ClientCount);
+
+        // Legitimate local overlay origin succeeds.
+        using (var validWs = new ClientWebSocket())
+        {
+            validWs.Options.SetRequestHeader("Origin", $"http://localhost:{httpPort}");
+            await validWs.ConnectAsync(new Uri($"ws://localhost:{wsPort}/?device=BAND9"), CancellationToken.None);
+            await WaitUntilAsync(() => server.ClientCount == 1, TimeSpan.FromSeconds(2));
+
+            await server.BroadcastAsync("BAND9", "{\"bpm\":91}");
+            string msg = await ReceiveTextAsync(validWs, TimeSpan.FromSeconds(2));
+            Assert.Contains("\"bpm\":91", msg);
+        }
+    }
+
     private static async Task WaitUntilAsync(Func<bool> predicate, TimeSpan timeout)
     {
         var deadline = DateTime.UtcNow + timeout;

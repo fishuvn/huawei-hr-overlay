@@ -76,7 +76,8 @@ public class HttpOverlayServer : IAsyncDisposable
     {
         _cachedHtml = LoadEmbeddedOverlay();
         _cts = new CancellationTokenSource();
-        _listener.Prefixes.Add(OverlayUrl);
+        _listener.Prefixes.Add($"http://localhost:{ListeningPort}/");
+        _listener.Prefixes.Add($"http://127.0.0.1:{ListeningPort}/");
         _listener.Start();
         _serveLoop = ServeLoopAsync(_cts.Token);
     }
@@ -181,20 +182,98 @@ public class HttpOverlayServer : IAsyncDisposable
     {
         try
         {
-            var path = ctx.Request.Url?.AbsolutePath ?? "/";
-            ctx.Response.Headers.Add("Access-Control-Allow-Origin", "*");
-            ctx.Response.Headers.Add("Cache-Control", "no-store");
+            if (!LocalServerSecurity.IsLoopbackRemoteEndpoint(ctx.Request.RemoteEndPoint?.Address))
+            {
+                WriteResponse(ctx, 403, "application/json; charset=utf-8", "{\"error\":\"Loopback access only.\"}");
+                return;
+            }
 
-            if (path == "/status")
+            ctx.Response.Headers.Add("Cache-Control", "no-store");
+            ctx.Response.Headers.Add("X-Content-Type-Options", "nosniff");
+            ctx.Response.Headers.Add("Referrer-Policy", "no-referrer");
+
+            // Never send wildcard CORS (*). Only echo exact validated local overlay origin.
+            string? origin = ctx.Request.Headers["Origin"];
+            bool hasOrigin = !string.IsNullOrWhiteSpace(origin);
+            bool originAllowed = LocalServerSecurity.IsAllowedOrigin(origin, ListeningPort, allowMissingOrigin: true);
+            if (hasOrigin && originAllowed)
             {
-                WriteResponse(ctx, 200, "application/json; charset=utf-8", StatusJson(GetQueryValue(ctx, "device")));
+                ctx.Response.Headers.Add("Access-Control-Allow-Origin", origin!.Trim());
+                ctx.Response.Headers.Add("Vary", "Origin");
             }
-            else
+
+            string method = ctx.Request.HttpMethod;
+            if (string.Equals(method, "OPTIONS", StringComparison.OrdinalIgnoreCase))
             {
-                WriteResponse(ctx, 200, "text/html; charset=utf-8", _cachedHtml);
+                if (!hasOrigin || !originAllowed)
+                {
+                    WriteResponse(ctx, 403, "application/json; charset=utf-8", "{\"error\":\"Origin not allowed.\"}");
+                    return;
+                }
+                ctx.Response.Headers.Add("Access-Control-Allow-Methods", "GET, HEAD");
+                ctx.Response.StatusCode = 204;
+                return;
             }
+
+            if (!string.Equals(method, "GET", StringComparison.OrdinalIgnoreCase)
+                && !string.Equals(method, "HEAD", StringComparison.OrdinalIgnoreCase))
+            {
+                ctx.Response.Headers.Add("Allow", "GET, HEAD");
+                WriteResponse(ctx, 405, "application/json; charset=utf-8", "{\"error\":\"Method not allowed.\"}");
+                return;
+            }
+
+            bool isHead = string.Equals(method, "HEAD", StringComparison.OrdinalIgnoreCase);
+            string path = ctx.Request.Url?.AbsolutePath ?? "/";
+
+            if (string.Equals(path, "/status", StringComparison.OrdinalIgnoreCase))
+            {
+                if (!TryGetValidatedDeviceQuery(ctx, out string? deviceId, out bool invalid))
+                {
+                    WriteResponse(ctx, 400, "application/json; charset=utf-8", "{\"error\":\"Invalid device identifier.\"}", isHead);
+                    return;
+                }
+
+                WriteResponse(ctx, 200, "application/json; charset=utf-8", StatusJson(deviceId), isHead);
+                return;
+            }
+
+            if (path == "/" || string.Equals(path, "/index.html", StringComparison.OrdinalIgnoreCase))
+            {
+                WriteResponse(ctx, 200, "text/html; charset=utf-8", _cachedHtml, isHead);
+                return;
+            }
+
+            if (path.StartsWith("/overlay/", StringComparison.OrdinalIgnoreCase))
+            {
+                string rawId = Uri.UnescapeDataString(path["/overlay/".Length..]);
+                if (!LocalServerSecurity.TryValidateDeviceId(rawId, out _))
+                {
+                    WriteResponse(ctx, 400, "application/json; charset=utf-8", "{\"error\":\"Invalid device identifier.\"}", isHead);
+                    return;
+                }
+
+                WriteResponse(ctx, 200, "text/html; charset=utf-8", _cachedHtml, isHead);
+                return;
+            }
+
+            if (string.Equals(path, "/favicon.ico", StringComparison.OrdinalIgnoreCase))
+            {
+                ctx.Response.StatusCode = 204;
+                return;
+            }
+
+            WriteResponse(ctx, 404, "application/json; charset=utf-8", "{\"error\":\"Not found.\"}", isHead);
         }
-        catch { /* ignore */ }
+        catch
+        {
+            // Never leak internal exception details to HTTP clients.
+            try
+            {
+                WriteResponse(ctx, 500, "application/json; charset=utf-8", "{\"error\":\"Internal server error.\"}");
+            }
+            catch { }
+        }
         finally
         {
             try { ctx.Response.Close(); } catch { }
@@ -298,21 +377,42 @@ public class HttpOverlayServer : IAsyncDisposable
     private static string SerializeDto(TelemetryStatusDto dto) =>
         JsonSerializer.Serialize(dto, JsonOptions);
 
-    private static string? GetQueryValue(HttpListenerContext ctx, string key)
+    private static bool TryGetValidatedDeviceQuery(HttpListenerContext ctx, out string? deviceId, out bool invalid)
     {
+        deviceId = null;
+        invalid = false;
         var query = ctx.Request.Url?.Query;
-        if (string.IsNullOrEmpty(query)) return null;
-        var m = Regex.Match(query, $@"(?:^|[?&]){key}=([^&]+)", RegexOptions.IgnoreCase);
-        return m.Success ? Uri.UnescapeDataString(m.Groups[1].Value).ToUpperInvariant() : null;
+        if (string.IsNullOrEmpty(query)) return true;
+
+        var m = Regex.Match(query, @"(?:^|[?&])device=([^&]*)", RegexOptions.IgnoreCase);
+        if (!m.Success) return true;
+
+        string decoded;
+        try { decoded = Uri.UnescapeDataString(m.Groups[1].Value); }
+        catch
+        {
+            invalid = true;
+            return false;
+        }
+
+        if (!LocalServerSecurity.TryValidateDeviceId(decoded, out string normalized))
+        {
+            invalid = true;
+            return false;
+        }
+
+        deviceId = normalized;
+        return true;
     }
 
-    private static void WriteResponse(HttpListenerContext ctx, int statusCode, string contentType, string body)
+    private static void WriteResponse(HttpListenerContext ctx, int statusCode, string contentType, string body, bool headOnly = false)
     {
         var bytes = Encoding.UTF8.GetBytes(body);
         ctx.Response.StatusCode = statusCode;
         ctx.Response.ContentType = contentType;
         ctx.Response.ContentLength64 = bytes.Length;
-        ctx.Response.OutputStream.Write(bytes, 0, bytes.Length);
+        if (!headOnly)
+            ctx.Response.OutputStream.Write(bytes, 0, bytes.Length);
     }
 
     private static string LoadEmbeddedOverlay()

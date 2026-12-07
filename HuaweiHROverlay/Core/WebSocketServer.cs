@@ -24,6 +24,7 @@ public class WebSocketServer : IAsyncDisposable
     private readonly HttpListener _listener = new();
     private readonly ConcurrentDictionary<long, ClientSession> _clients = new();
     private readonly int _clientQueueCapacity;
+    private readonly int _allowedHttpPort;
     private readonly TimeSpan _sendTimeout;
     private CancellationTokenSource? _cts;
     private Task? _acceptLoop;
@@ -31,6 +32,7 @@ public class WebSocketServer : IAsyncDisposable
     private int _disposed;
 
     public int ListeningPort { get; }
+    public int AllowedHttpPort => _allowedHttpPort;
     public string Uri => $"ws://localhost:{ListeningPort}/";
     public int ClientCount => _clients.Count;
 
@@ -39,15 +41,19 @@ public class WebSocketServer : IAsyncDisposable
     public WebSocketServer(
         int port = Port,
         int clientQueueCapacity = DefaultClientQueueCapacity,
-        TimeSpan? sendTimeout = null)
+        TimeSpan? sendTimeout = null,
+        int allowedHttpPort = HttpOverlayServer.Port)
     {
         if (port is <= 0 or > 65535)
             throw new ArgumentOutOfRangeException(nameof(port));
+        if (allowedHttpPort is <= 0 or > 65535)
+            throw new ArgumentOutOfRangeException(nameof(allowedHttpPort));
         if (clientQueueCapacity < 1)
             throw new ArgumentOutOfRangeException(nameof(clientQueueCapacity));
 
         ListeningPort = port;
         _clientQueueCapacity = clientQueueCapacity;
+        _allowedHttpPort = allowedHttpPort;
         _sendTimeout = sendTimeout ?? DefaultSendTimeout;
     }
 
@@ -97,25 +103,60 @@ public class WebSocketServer : IAsyncDisposable
             try { ctx = await _listener.GetContextAsync().ConfigureAwait(false); }
             catch { break; }
 
-            if (ctx.Request.IsWebSocketRequest)
+            if (!LocalServerSecurity.IsLoopbackRemoteEndpoint(ctx.Request.RemoteEndPoint?.Address))
             {
-                _ = HandleClientAsync(ctx, ct);
+                RejectRequest(ctx, 403, "Loopback access only.");
+                continue;
             }
-            else
+
+            // Browser connections include Origin; enforce local overlay origin while allowing
+            // non-browser local clients that omit the Origin header.
+            string? origin = ctx.Request.Headers["Origin"];
+            if (!LocalServerSecurity.IsAllowedOrigin(origin, _allowedHttpPort, allowMissingOrigin: true))
             {
-                ctx.Response.StatusCode = 400;
-                ctx.Response.Close();
+                RejectRequest(ctx, 403, "Origin not allowed.");
+                continue;
             }
+
+            if (!ctx.Request.IsWebSocketRequest)
+            {
+                RejectRequest(ctx, 400, "WebSocket upgrade required.");
+                continue;
+            }
+
+            if (!TryParseDeviceFilter(ctx.Request.Url?.Query, out string? deviceId))
+            {
+                RejectRequest(ctx, 400, "Invalid device identifier.");
+                continue;
+            }
+
+            _ = HandleClientAsync(ctx, deviceId, ct);
         }
     }
 
-    private async Task HandleClientAsync(HttpListenerContext ctx, CancellationToken serverCt)
+    private static void RejectRequest(HttpListenerContext ctx, int statusCode, string reason)
+    {
+        try
+        {
+            byte[] body = Encoding.UTF8.GetBytes(reason);
+            ctx.Response.StatusCode = statusCode;
+            ctx.Response.ContentType = "text/plain; charset=utf-8";
+            ctx.Response.ContentLength64 = body.Length;
+            ctx.Response.OutputStream.Write(body, 0, body.Length);
+        }
+        catch { }
+        finally
+        {
+            try { ctx.Response.Close(); } catch { }
+        }
+    }
+
+    private async Task HandleClientAsync(HttpListenerContext ctx, string? deviceId, CancellationToken serverCt)
     {
         WebSocketContext wsCtx;
         try { wsCtx = await ctx.AcceptWebSocketAsync(null).ConfigureAwait(false); }
         catch { return; }
 
-        string? deviceId = ParseDeviceFilter(ctx.Request.Url?.Query);
         long clientId = Interlocked.Increment(ref _nextClientId);
         var session = new ClientSession(
             clientId,
@@ -174,13 +215,23 @@ public class WebSocketServer : IAsyncDisposable
             ClientCountChanged?.Invoke(this, _clients.Count);
     }
 
-    private static string? ParseDeviceFilter(string? query)
+    private static bool TryParseDeviceFilter(string? query, out string? deviceId)
     {
-        if (string.IsNullOrEmpty(query)) return null;
-        var m = Regex.Match(query, @"(?:^|[?&])device=([^&]+)", RegexOptions.IgnoreCase);
-        if (!m.Success) return null;
-        string decoded = System.Uri.UnescapeDataString(m.Groups[1].Value).Trim();
-        return string.IsNullOrEmpty(decoded) ? null : decoded.ToUpperInvariant();
+        deviceId = null;
+        if (string.IsNullOrEmpty(query)) return true;
+
+        var m = Regex.Match(query, @"(?:^|[?&])device=([^&]*)", RegexOptions.IgnoreCase);
+        if (!m.Success) return true;
+
+        string decoded;
+        try { decoded = System.Uri.UnescapeDataString(m.Groups[1].Value); }
+        catch { return false; }
+
+        if (!LocalServerSecurity.TryValidateDeviceId(decoded, out string normalized))
+            return false;
+
+        deviceId = normalized;
+        return true;
     }
 
     public async ValueTask DisposeAsync()
